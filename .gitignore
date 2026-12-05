@@ -18,3 +18,7 @@ demo/
 models/*.onnx
 models/*.pt
 *.pt
+
+# 개인 PC 설정
+release_target.txt
+update_source.txt

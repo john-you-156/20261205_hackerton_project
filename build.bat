@@ -68,6 +68,11 @@ if exist "models\yolov8n.onnx" (
 )
 copy /y README.md "dist\GateGuard\" >nul
 > "dist\GateGuard\run_demo.bat" echo @start "" "%%~dp0GateGuard.exe" --demo
+copy /y "tools\update_app.bat" "dist\GateGuard\update.bat" >nul
+copy /y "tools\update.ps1" "dist\GateGuard\update.ps1" >nul
+set "GV="
+for /f %%v in ('git rev-parse --short HEAD 2^>nul') do set "GV=%%v"
+> "dist\GateGuard\VERSION.txt" echo %DATE% %TIME:~0,5% %GV%
 
 call make_zip.bat nopause
 
@@ -77,4 +82,5 @@ echo   Done:  dist\GateGuard\GateGuard.exe
 echo          dist\GateGuard.zip  (copy this to the Victus, unzip, run GateGuard.exe)
 echo   Demo:  GateGuard.exe --demo   or   run_demo.bat
 echo ==========================================================
-pause
+if /i not "%~1"=="nopause" pause
+exit /b 0

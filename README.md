@@ -116,6 +116,19 @@
 [Victus] 압축 풀기 → GateGuard.exe 실행 (Python 설치 불필요)
 ```
 
+### ✅ 업데이트는 2단계면 끝 (처음 설치 후)
+| 어디서 | 할 일 |
+|---|---|
+| **L540** | USB 꽂고 `C:\GateGuard\update_build.bat` **더블클릭** → 최신 코드 받기·빌드·USB에 `GateGuard.zip` 복사까지 자동 |
+| **Victus** | USB 꽂고 GateGuard 화면의 **⟳ 업데이트** 버튼 (또는 앱 폴더의 `update.bat` 더블클릭) → 앱이 꺼졌다가 새 버전으로 다시 켜짐 |
+
+- Victus 업데이트는 USB·다운로드·바탕화면·앱 폴더에서 **가장 최근 `GateGuard.zip`** 을 알아서 찾습니다(카톡·메일로 받아 다운로드 폴더에 둬도 됨).
+- `config.json`(ROI·설정·학습값), `learn`, `records`, `logs` 는 **건드리지 않습니다.**
+- 창 제목에 `[빌드 날짜 시각 커밋]` 이 보여 어떤 버전인지 바로 알 수 있습니다.
+- USB 대신 공유 폴더(예: 구글 드라이브 동기화 폴더)를 쓰려면: L540 저장소 폴더에 `release_target.txt`, Victus 앱 폴더에 `update_source.txt` 를 만들고 그 폴더 경로를 한 줄 적어 두세요.
+
+> 이 방식이 들어간 버전을 **처음 한 번만** 아래 절차(빌드 → ZIP 풀어서 덮어쓰기)로 설치하면, 그다음부터는 위 2단계만 하면 됩니다.
+
 ### L540 준비 (한 번만)
 1. **Windows 10/11 64비트** (Windows 7은 최신 Python이 지원하지 않음)
 2. [python.org](https://www.python.org/downloads/windows/)에서 **Python 3.11 (64-bit)** 설치 — 설치 첫 화면에서 **“Add python.exe to PATH” 체크**
@@ -308,6 +321,8 @@ gateguard/
   demo.py, selftest.py     합성 개찰구 영상, 화면 없는 점검
   ui/app.py, ui/dialogs.py Tkinter 화면 (소스 선택, ROI 그리기, 설정)
 build.bat                  L540 빌드 (가상환경 → 설치 → 셀프테스트 → EXE → ZIP)
+update_build.bat           L540 원클릭: git pull → build.bat → USB 로 ZIP 복사
+tools/update.ps1           Victus 원클릭 업데이트 (앱 폴더의 update.bat / ⟳ 업데이트 버튼이 실행)
 ```
 
 ```

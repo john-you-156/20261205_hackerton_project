@@ -18,7 +18,7 @@ from ..capture import MODE_LABELS
 from .. import learn
 from ..colorutil import DEFAULT_RED_HSV, hsv_to_hex
 from ..config import Config
-from ..paths import data_dir
+from ..paths import base_dir, data_dir
 from ..pipeline import Monitor
 from .dialogs import SettingsDialog, SourceDialog
 from .player import EventPlayer, FileClipSource, LiveClipSource
@@ -38,6 +38,15 @@ HINTS = {
     "line": "통과선: 통로를 가로질러 드래그(또는 두 점 클릭). A쪽→B쪽이 통과 방향 기준이 됩니다 (Esc 취소)",
     "calib": "화면 보정: CCTV 화면(또는 분할화면 한 칸)의 네 모서리를 클릭 (Esc 취소)",
 }
+
+
+def build_version():
+    """L540 빌드 때 기록한 VERSION.txt (빌드 날짜·커밋)."""
+    try:
+        with open(os.path.join(base_dir(), "VERSION.txt"), encoding="utf-8", errors="replace") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
 
 
 def open_path(path):
@@ -78,7 +87,8 @@ class GateGuardApp:
         self.shown_clean = None  # 지금 화면에 보이는 장면(ROI 그리기 전)
         self.learn_target = None  # None = 드래그 위치의 박스(없으면 새로 만듦), 숫자 = 그 박스
 
-        root.title(f"{APP_TITLE}  v{__version__}")
+        ver = build_version()
+        root.title(f"{APP_TITLE}  v{__version__}" + (f"   [빌드 {ver}]" if ver else ""))
         root.geometry("1280x760")
         root.minsize(980, 600)
         root.configure(bg=DARK)
@@ -127,6 +137,7 @@ class GateGuardApp:
         button("시험 경보", self.test_alarm)
         button("설정", self.open_settings)
         button("녹화 폴더", lambda: open_path(self.monitor.records_root()))
+        button("⟳ 업데이트", self.run_update, fg="#9fe0ff")
 
         main = tk.Frame(self.root, bg=DARK)
         main.pack(side="top", fill="both", expand=True)
@@ -934,6 +945,29 @@ class GateGuardApp:
             t.delete("1.0", "50.0")
         t.see("end")
         t.configure(state="disabled")
+
+    def run_update(self):
+        """USB·다운로드·바탕화면의 최신 GateGuard.zip 으로 업데이트 (update.bat 실행 후 종료)."""
+        script = os.path.join(base_dir(), "update.bat")
+        if not os.path.exists(script):
+            messagebox.showinfo("업데이트", "업데이트는 L540에서 빌드한 GateGuard.exe 폴더에서 쓸 수 있습니다.\n"
+                                "(이 폴더에 update.bat 이 없습니다)", parent=self.root)
+            return
+        if not messagebox.askyesno(
+                "업데이트", "USB·다운로드·바탕화면에서 가장 최근 GateGuard.zip 을 찾아 업데이트합니다.\n"
+                "프로그램이 잠시 꺼졌다가 자동으로 다시 켜집니다.\n(ROI·설정·학습·녹화는 그대로 유지)\n\n진행할까요?",
+                parent=self.root):
+            return
+        try:
+            self.config.save()
+        except OSError:
+            pass
+        if sys.platform.startswith("win"):
+            os.startfile(script)  # noqa: S606 - 같은 폴더의 업데이트 스크립트
+        else:
+            subprocess.Popen(["sh", script])
+        self.monitor.stop()
+        self.root.destroy()
 
     def on_close(self):
         if self.monitor.armed and not messagebox.askyesno("종료", "감시 중입니다. 종료할까요?", parent=self.root):
