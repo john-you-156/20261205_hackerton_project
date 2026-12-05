@@ -15,6 +15,7 @@ from PIL import Image, ImageTk
 from .. import APP_TITLE, __version__, demo
 from .. import geometry as geo
 from ..capture import MODE_LABELS
+from ..colorutil import DEFAULT_RED_HSV, hsv_to_hex, sample_hsv
 from ..config import Config
 from ..paths import data_dir
 from ..pipeline import Monitor
@@ -25,8 +26,9 @@ BTN = {"bg": "#2f3646", "fg": "white", "activebackground": "#465066", "activefor
        "relief": "flat", "bd": 0, "padx": 10, "pady": 6, "cursor": "hand2"}
 
 HINTS = {
-    "view": "ROI 위에서 마우스 오른쪽 클릭 → 이름 변경 / 허용 방향 / 삭제   |   Space: 알람 해제",
-    "zone": "금지구역: 꼭짓점을 차례로 클릭 → 더블클릭·Enter·오른쪽 클릭으로 완료 (Esc 취소)",
+    "view": "ROI 위에서 마우스 오른쪽 클릭 → 이름 변경 / 색상 추출 / 삭제   |   Space: 알람 해제",
+    "rect": "빨간불 ROI: 경고등(표시등)을 감싸도록 드래그해서 박스를 그리세요. 박스는 불빛에 딱 맞게 작게! (Esc 취소)",
+    "pick": "색상 추출: 경고등이 '켜져 있을 때' 불빛 한가운데를 클릭하세요. 순간이면 먼저 '화면 정지' (Esc 취소)",
     "line": "통과선: 통로를 가로질러 드래그(또는 두 점 클릭). A쪽→B쪽이 통과 방향 기준이 됩니다 (Esc 취소)",
     "calib": "화면 보정: CCTV 화면(또는 분할화면 한 칸)의 네 모서리를 클릭 (Esc 취소)",
 }
@@ -63,6 +65,9 @@ class GateGuardApp:
         self.blink = False
         self.connecting = False
         self._status_t = 0.0
+        self.frozen = False
+        self.frozen_clean = None
+        self.pick_target = None  # None = 기본 감지 색, 숫자 = 해당 ROI 박스 전용 색
 
         root.title(f"{APP_TITLE}  v{__version__}")
         root.geometry("1280x760")
@@ -72,7 +77,6 @@ class GateGuardApp:
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         root.bind("<space>", lambda _e: self.ack_alarm())
         root.bind("<Escape>", lambda _e: self.cancel_draw())
-        root.bind("<Return>", lambda _e: self.finish_zone())
         self.monitor.start()
         root.after(30, self._tick)
         root.after(400, self._blink)
@@ -104,9 +108,11 @@ class GateGuardApp:
         calib_menu.add_command(label="보정 해제", command=self.clear_calib)
         self.calib_btn.configure(menu=calib_menu)
         self.calib_btn.pack(side="left", padx=3, pady=6)
-        button("■ 금지구역 그리기", lambda: self.set_mode("zone"), fg="#ff8a8a")
-        button("━ 통과선 그리기", lambda: self.set_mode("line"), fg="#ffd84d")
+        button("■ 빨간불 ROI 박스", lambda: self.set_mode("rect"), fg="#ff8a8a")
+        button("색상 추출(스포이드)", lambda: self.start_pick(None))
+        button("━ 통과선(꼬리물기)", lambda: self.set_mode("line"), fg="#ffd84d")
         button("ROI 전체 삭제", self.clear_rois)
+        self.btn_freeze = button("⏸ 화면 정지", self.toggle_freeze)
         tk.Frame(bar, width=14, bg=DARK).pack(side="left")
         button("시험 경보", self.test_alarm)
         button("설정", self.open_settings)
@@ -127,7 +133,6 @@ class GateGuardApp:
         c.bind("<Button-1>", self.on_press)
         c.bind("<B1-Motion>", self.on_drag)
         c.bind("<ButtonRelease-1>", self.on_release)
-        c.bind("<Double-Button-1>", self.on_double)
         c.bind("<Motion>", self.on_motion)
         c.bind("<Button-3>", self.on_right)
 
@@ -138,6 +143,16 @@ class GateGuardApp:
                                  activebackground="#b32626", activeforeground="white", relief="flat",
                                  font=("", 13, "bold"), pady=8, cursor="hand2")
         self.btn_ack.pack(fill="x", pady=(0, 6))
+
+        colf = ttk.LabelFrame(side, text="빨간불 감지 색상", padding=6)
+        colf.pack(fill="x", pady=(0, 6))
+        self.swatch = tk.Label(colf, text="      ", bg=hsv_to_hex(self._target_hsv()), relief="solid", bd=1)
+        self.swatch.grid(row=0, column=0, rowspan=2, sticky="ns", padx=(0, 8))
+        self.lbl_color = ttk.Label(colf, text="")
+        self.lbl_color.grid(row=0, column=1, columnspan=2, sticky="w")
+        ttk.Button(colf, text="색상 추출", command=lambda: self.start_pick(None)).grid(row=1, column=1, sticky="w")
+        ttk.Button(colf, text="기본 빨강", command=self.reset_color).grid(row=1, column=2, sticky="w", padx=4)
+        self._refresh_swatch()
 
         st = ttk.LabelFrame(side, text="상태", padding=6)
         st.pack(fill="x")
@@ -173,6 +188,8 @@ class GateGuardApp:
     def choose_source(self):
         if self.mode != "view":
             self.cancel_draw()
+        if self.frozen:
+            self.toggle_freeze()
         res = SourceDialog(self.root, self.config["source"], on_demo=True).show()
         if not res:
             return
@@ -258,12 +275,13 @@ class GateGuardApp:
         res = SettingsDialog(self.root, cfg).show()
         if not res:
             return
-        for key in ("detect", "alarm", "record", "notify", "work_width"):
+        for key in ("detect", "color", "alarm", "record", "notify", "work_width"):
             self.config[key] = res[key]
         self.config.save()
         self.monitor.reload_settings()
         if res.get("work_width") != old_width:
             self.monitor.calib_changed()
+        self._refresh_swatch()
         self.log("설정 저장됨")
 
     # ------------------------------------------------------------------ ROI 그리기
@@ -274,6 +292,7 @@ class GateGuardApp:
         self.cancel_draw()
         self.mode = mode
         self.hint.configure(text=HINTS[mode], bg="#3b2f0b" if mode != "calib" else "#0b3b22")
+        self.canvas.configure(cursor="tcross" if mode == "pick" else "crosshair")
 
     def cancel_draw(self):
         if self.mode == "calib":
@@ -282,10 +301,14 @@ class GateGuardApp:
         self.mode = "view"
         self.draft = []
         self.press_xy = None
+        self.pick_target = None
         self.canvas.delete("draft")
+        self.canvas.configure(cursor="crosshair")
         self.hint.configure(text=HINTS["view"], bg="#11141b")
 
     def start_calib(self):
+        if self.frozen:
+            self.toggle_freeze()
         if self.monitor.get_display()[0] is None:
             messagebox.showinfo("화면 보정", "영상이 들어온 뒤에 보정할 수 있습니다.", parent=self.root)
             return
@@ -338,14 +361,15 @@ class GateGuardApp:
         p = self._to_norm(e.x, e.y)
         if p is None or self.mode == "view":
             return
-        if self.mode == "zone":
-            self.draft.append(p)
-        elif self.mode == "line":
+        if self.mode == "pick":
+            self._pick_color(p)
+            return
+        if self.mode in ("line", "rect"):
             if not self.draft:
                 self.draft = [p]
                 self.press_xy = (e.x, e.y)
             else:
-                self._finish_line(p)
+                self._finish_two_point(p)
                 return
         elif self.mode == "calib":
             self.draft.append(p)
@@ -357,53 +381,124 @@ class GateGuardApp:
 
     def on_drag(self, e):
         self.mouse = (e.x, e.y)
-        if self.mode == "line":
+        if self.mode in ("line", "rect"):
             self._redraw_draft()
 
     def on_release(self, e):
-        if self.mode != "line" or len(self.draft) != 1 or self.press_xy is None:
+        if self.mode not in ("line", "rect") or len(self.draft) != 1 or self.press_xy is None:
             return
         if abs(e.x - self.press_xy[0]) + abs(e.y - self.press_xy[1]) > 15:
             p = self._to_norm(e.x, e.y)
             if p is not None:
-                self._finish_line(p)
+                self._finish_two_point(p)
         self.press_xy = None
-
-    def on_double(self, _e):
-        if self.mode == "zone":
-            self.finish_zone()
 
     def on_motion(self, e):
         self.mouse = (e.x, e.y)
-        if self.mode in ("zone", "line", "calib") and self.draft:
+        if self.mode in ("line", "rect", "calib") and self.draft:
             self._redraw_draft()
 
     def on_right(self, e):
-        if self.mode == "zone":
-            self.finish_zone()
-            return
         if self.mode != "view" or not self.view:
             return
         hit = self._hit_test(e.x, e.y)
         if hit:
             self._roi_menu(hit, e)
 
-    def finish_zone(self):
-        if self.mode != "zone":
-            return
-        pts = []
-        for p in self.draft:
-            if not pts or abs(p[0] - pts[-1][0]) + abs(p[1] - pts[-1][1]) > 0.003:
-                pts.append(p)
-        if len(pts) < 3:
-            messagebox.showinfo("금지구역", "꼭짓점을 3개 이상 찍어 주세요.", parent=self.root)
-            return
+    def _finish_two_point(self, p2):
+        if self.mode == "rect":
+            self._finish_rect(p2)
+        else:
+            self._finish_line(p2)
+
+    def _finish_rect(self, p2):
+        p1 = self.draft[0]
+        if self.view:
+            s, _ox, _oy, w, h = self.view
+            if abs(p2[0] - p1[0]) * w * s < 5 or abs(p2[1] - p1[1]) * h * s < 5:
+                return
+        x1, x2 = sorted((p1[0], p2[0]))
+        y1, y2 = sorted((p1[1], p2[1]))
         zid = self.config.next_id("zones")
-        self.config["zones"] = self.config["zones"] + [{"id": zid, "name": f"금지구역 {zid}", "points": pts}]
+        zone = {"id": zid, "name": f"빨간불 {zid}", "mode": "color",
+                "points": [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]}
+        self.config["zones"] = self.config["zones"] + [zone]
         self.config.save()
         self.monitor.rois_changed()
-        self.log(f"금지구역 {zid} 추가")
+        self.log(f"빨간불 ROI {zid} 추가 (현장 불빛 색은 '색상 추출'로 맞추세요)")
         self.cancel_draw()
+
+    # ------------------------------------------------------------------ 색상
+    def _target_hsv(self):
+        return self.config["color"].get("target_hsv") or DEFAULT_RED_HSV
+
+    def _refresh_swatch(self):
+        hsv = self._target_hsv()
+        self.swatch.configure(bg=hsv_to_hex(hsv))
+        custom = sum(1 for z in self.config["zones"] if z.get("color_hsv"))
+        text = f"H {hsv[0]}  S {hsv[1]}  V {hsv[2]}  {hsv_to_hex(hsv)}"
+        if custom:
+            text += f"\n(박스 전용 색 {custom}개)"
+        self.lbl_color.configure(text=text)
+
+    def start_pick(self, zone_id):
+        self.set_mode("pick")
+        if self.mode != "pick":
+            return
+        self.pick_target = zone_id
+        if zone_id is not None:
+            self.hint.configure(text=f"[빨간불 {zone_id} 전용] " + HINTS["pick"])
+
+    def toggle_freeze(self):
+        self.frozen = not self.frozen
+        if self.frozen:
+            self.frozen_clean = self.monitor.get_clean()
+            self.btn_freeze.configure(text="▶ 화면 재생", bg="#8a5a00")
+            self.log("화면 정지 (감시는 계속됩니다)", to_file=False)
+        else:
+            self.frozen_clean = None
+            self.btn_freeze.configure(text="⏸ 화면 정지", bg=BTN["bg"])
+            self.last_disp = -1
+
+    def _pick_color(self, p):
+        clean = self.frozen_clean if self.frozen else self.monitor.get_clean()
+        target = self.pick_target
+        if clean is None:
+            messagebox.showinfo("색상 추출", "영상이 들어온 뒤에 추출할 수 있습니다.", parent=self.root)
+            return
+        h, w = clean.shape[:2]
+        hsv = sample_hsv(clean, p[0] * w, p[1] * h)
+        if hsv is None:
+            return
+        if (hsv[1] < 60 or hsv[2] < 60) and not messagebox.askyesno(
+                "색상 추출", f"고른 색이 흐리거나 어둡습니다 (S {hsv[1]}, V {hsv[2]}).\n"
+                "불이 켜져 있을 때 불빛 한가운데를 다시 찍는 것이 좋습니다.\n\n그래도 이 색으로 할까요?",
+                parent=self.root):
+            return
+        if target is None:
+            col = dict(self.config["color"])
+            col["target_hsv"] = hsv
+            self.config["color"] = col
+            where = "기본 감지 색"
+        else:
+            self._update_item("zones", target, lambda it: it.update(color_hsv=hsv), notify=False)
+            where = f"빨간불 {target} 전용 색"
+        self.config.save()
+        self.monitor.rois_changed()
+        self._refresh_swatch()
+        self.log(f"{where} 설정: H {hsv[0]} S {hsv[1]} V {hsv[2]} ({hsv_to_hex(hsv)})")
+        self.cancel_draw()
+        if self.frozen:
+            self.toggle_freeze()
+
+    def reset_color(self):
+        col = dict(self.config["color"])
+        col["target_hsv"] = list(DEFAULT_RED_HSV)
+        self.config["color"] = col
+        self.config.save()
+        self.monitor.rois_changed()
+        self._refresh_swatch()
+        self.log("기본 감지 색을 빨강으로 되돌림")
 
     def _finish_line(self, p2):
         p1 = self.draft[0]
@@ -438,8 +533,13 @@ class GateGuardApp:
         if not self.view or not self.draft:
             return
         pts = [self._to_canvas(p) for p in self.draft]
-        color = {"zone": "#ff4d4d", "line": "#ffd84d", "calib": "#33dd66"}.get(self.mode, "white")
-        if self.mouse and self.mode in ("zone", "line", "calib"):
+        color = {"rect": "#ff4d4d", "line": "#ffd84d", "calib": "#33dd66"}.get(self.mode, "white")
+        if self.mode == "rect":
+            if self.mouse:
+                (x1, y1), (x2, y2) = pts[0], self.mouse
+                c.create_rectangle(x1, y1, x2, y2, outline=color, width=2, dash=(6, 3), tags="draft")
+            return
+        if self.mouse and self.mode in ("line", "calib"):
             pts_line = pts + [self.mouse]
         else:
             pts_line = pts
@@ -472,6 +572,19 @@ class GateGuardApp:
         menu.add_command(label=item.get("name", ""), state="disabled")
         menu.add_separator()
         menu.add_command(label="이름 변경…", command=lambda: self._rename(kind, rid))
+        if kind == "zones":
+            mvar = tk.StringVar(value=item.get("mode", "color"))
+            self._menu_mode_var = mvar
+            menu.add_separator()
+            menu.add_radiobutton(label="감지 방식: 빨간불(색상)", value="color", variable=mvar,
+                                 command=lambda: self._set_zone_mode(rid, "color"))
+            menu.add_radiobutton(label="감지 방식: 움직임(침입)", value="motion", variable=mvar,
+                                 command=lambda: self._set_zone_mode(rid, "motion"))
+            menu.add_separator()
+            menu.add_command(label="이 박스만 색상 추출(스포이드)…", command=lambda: self.start_pick(rid))
+            if item.get("color_hsv"):
+                menu.add_command(label="이 박스도 기본 감지 색 사용",
+                                 command=lambda: self._update_item("zones", rid, lambda it: it.pop("color_hsv", None)))
         if kind == "lines":
             var = tk.StringVar(value=item.get("allowed", "both"))
             self._menu_var = var
@@ -486,14 +599,20 @@ class GateGuardApp:
         finally:
             menu.grab_release()
 
-    def _update_item(self, kind, rid, fn):
+    def _update_item(self, kind, rid, fn, notify=True):
         items = [dict(it) for it in self.config[kind]]
         for it in items:
             if it["id"] == rid:
                 fn(it)
         self.config[kind] = items
-        self.config.save()
-        self.monitor.rois_changed()
+        if notify:
+            self.config.save()
+            self.monitor.rois_changed()
+            self._refresh_swatch()
+
+    def _set_zone_mode(self, rid, mode):
+        self._update_item("zones", rid, lambda it: it.update(mode=mode))
+        self.log(f"ROI {rid} 감지 방식: {'빨간불(색상)' if mode == 'color' else '움직임(침입)'}")
 
     def _rename(self, kind, rid):
         item = next((it for it in self.config[kind] if it["id"] == rid), None)
@@ -555,6 +674,8 @@ class GateGuardApp:
         self.banner_until = time.time() + max(4.0, float(self.config["alarm"].get("duration_sec", 6)))
 
     def _update_video(self):
+        if self.frozen:
+            return
         frame, did = self.monitor.get_display()
         if frame is None or did == self.last_disp:
             return

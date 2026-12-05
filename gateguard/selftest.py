@@ -1,7 +1,7 @@
 """화면 없이 감지 엔진을 점검한다:  python main.py --selftest [영상파일]
 
-영상을 지정하지 않으면 합성 개찰구 영상을 만들어 꼬리물기·역방향·금지구역 경보가
-정확히 한 번씩 나는지 확인한다(카메라 없이 L540 에서 설치 확인용).
+영상을 지정하지 않으면 합성 개찰구 영상을 만들어 꼬리물기 1회, 빨간불(경고등) 2회 경보가
+정확히 나는지 확인한다(카메라 없이 L540 에서 설치 확인용).
 """
 import os
 import queue
@@ -75,7 +75,7 @@ def run_selftest(video=None, keep=False):
     if use_demo:
         got = [e["type"] for e in events]
         if sorted(got) == sorted(demo.EXPECTED):
-            print("\n결과: 통과 ✅ (꼬리물기·역방향·금지구역 각 1회, 오경보 없음)")
+            print("\n결과: 통과 ✅ (꼬리물기 1회, 빨간불 2회, 오경보 없음)")
         else:
             print(f"\n결과: 확인 필요 ❌  기대 {demo.EXPECTED}, 실제 {got}")
             result = 1

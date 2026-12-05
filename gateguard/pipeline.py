@@ -18,6 +18,7 @@ from .person import PersonDetector
 from .recorder import ClipRecorder, save_jpg
 
 SPOKEN = {
+    "color": "빨간불 경고등",
     "zone": "금지구역 침입",
     "tailgate": "꼬리물기",
     "reverse": "역방향 통과",
@@ -58,6 +59,7 @@ class Monitor:
         self._signal_alerted = False
         self._display = None
         self._display_id = 0
+        self._clean = None
         self._lock = threading.Lock()
         self._running = False
         self._thread = None
@@ -151,6 +153,11 @@ class Monitor:
         with self._lock:
             return self._display, self._display_id
 
+    def get_clean(self):
+        """ROI·글자를 그리기 전 영상(색상 추출용)."""
+        with self._lock:
+            return self._clean
+
     def work_size(self):
         return self._work_size
 
@@ -177,8 +184,10 @@ class Monitor:
     def _build_rules(self):
         ww, wh = self._work_size
         det_size = (ww // 2, wh // 2)
-        self.rules = RuleEngine(self.cfg["zones"], self.cfg["lines"], det_size, self.cfg["detect"])
-        self.zone_masks_work = {z["id"]: geo.poly_mask(z["points"], ww, wh) for z in self.cfg["zones"] if len(z["points"]) >= 3}
+        self.rules = RuleEngine(self.cfg["zones"], self.cfg["lines"], det_size, self.cfg["detect"],
+                                work_size=(ww, wh), color_cfg=self.cfg.get("color"))
+        self.zone_masks_work = {z["id"]: geo.poly_mask(z["points"], ww, wh) for z in self.cfg["zones"]
+                                if len(z["points"]) >= 3 and z.get("mode") == "motion"}
         self._rules_dirty = False
 
     def _loop(self):
@@ -229,7 +238,7 @@ class Monitor:
             disp = cv2.resize(frame, (out_w, out_h), interpolation=cv2.INTER_AREA)
             draw_calibration(disp, self.calib_preview)
             draw_status(disp, "화면 보정: CCTV 화면의 네 모서리를 차례로 클릭", False, self.fps)
-            self._publish(disp)
+            self._publish(disp, None)
             return
 
         ww, wh = self._work_size
@@ -248,12 +257,18 @@ class Monitor:
             self._build_rules()
 
         warm = t - self._warm_start >= float(self.cfg["detect"].get("warmup_sec", 3))
-        events = self.rules.update(fg, t) if warm else []
+        events = self.rules.update(fg, t, work=work) if warm else []
         confirmed = []
-        if self.armed:
+        if not self.armed:
+            for ev in events:
+                if ev["type"] == "color":
+                    ev["_rule_obj"].silence(t)
+        else:
             for ev in events:
                 rule = ev.pop("_rule_obj")
-                if ev["type"] == "zone":
+                if ev["type"] == "color":
+                    rule.accept(t)
+                elif ev["type"] == "zone":
                     if self.person is not None and self.person.available:
                         boxes = self.person.detect(work)
                         mask = self.zone_masks_work.get(ev["rule_id"])
@@ -264,19 +279,20 @@ class Monitor:
                     rule.accept(t)
                 confirmed.append(ev)
 
-        disp = work
-        draw_rois(disp, self.cfg["zones"], self.cfg["lines"], self.rules.zone_rules, self.rules.line_rules, t)
+        disp = work.copy()
+        draw_rois(disp, self.cfg["zones"], self.cfg["lines"], self.rules, t, self.cfg.get("color"))
         extra = "" if warm else "배경 학습 중…"
         draw_status(disp, self.cfg["notify"].get("station_name", ""), self.armed, self.fps, extra,
                     alarm=self.alarm_active, now=t)
         self.recorder.push(disp, t)
         for ev in confirmed:
             self._emit(ev, disp, t)
-        self._publish(disp)
+        self._publish(disp, work)
 
-    def _publish(self, disp):
+    def _publish(self, disp, clean):
         with self._lock:
             self._display = disp
+            self._clean = clean
             self._display_id += 1
 
     # ------------------------------------------------------------------ 이벤트

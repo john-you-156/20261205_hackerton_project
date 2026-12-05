@@ -22,7 +22,10 @@ DEFAULTS = {
     # 4점 원근 보정(정규화 좌표, 원본 프레임 기준). None 이면 보정 없음
     "calib": None,
     "work_width": 960,
-    "zones": [],  # {"id": 1, "name": "금지구역 1", "points": [[x, y], ...]}
+    # ROI 박스: {"id": 1, "name": "빨간불 1", "points": [[x, y] x4], "mode": "color",
+    #            "color_hsv": [h, s, v] (없으면 기본 감지 색 사용)}
+    # mode "color" = 빨간불(경고등) 색상 감지, "motion" = 움직임(침입) 감지
+    "zones": [],
     "lines": [],  # {"id": 1, "name": "통과선 1", "p1": [x, y], "p2": [x, y], "allowed": "both"}
     "detect": {
         "sensitivity": 55,        # 1~100, 높을수록 작은 변화도 움직임으로 봄
@@ -36,6 +39,15 @@ DEFAULTS = {
         "use_ai": False,          # models/yolov8n.onnx 로 사람 여부 2차 확인
         "ai_conf": 0.35,
         "signal_lost_sec": 10,    # 영상 끊김 알림 기준
+    },
+    "color": {
+        "target_hsv": [0, 210, 230],  # 기본 감지 색(빨강). 화면에서 '색상 추출'로 현장 색으로 바꿈
+        "h_tol": 12,                  # 색상(H) 허용 범위 ±
+        "s_tol": 90,                  # 채도 허용(목표보다 이만큼 낮아도 인정)
+        "v_tol": 90,                  # 밝기 허용(목표보다 이만큼 어두워도 인정)
+        "ratio": 0.08,                # ROI 면적 중 같은 색 비율이 이 이상이면 '불 켜짐'
+        "hold_sec": 0.2,              # 이 시간 이상 켜져 있으면 경보
+        "ignore_initial": True,       # 감시 시작 때 이미 켜져 있던 불은 무시(새로 켜질 때만 경보)
     },
     "record": {
         "pre_sec": 5,

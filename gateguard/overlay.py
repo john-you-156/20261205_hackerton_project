@@ -6,6 +6,7 @@ import cv2
 import numpy as np
 
 from . import geometry as geo
+from .colorutil import DEFAULT_RED_HSV, hsv_to_bgr
 
 try:
     from PIL import Image, ImageDraw, ImageFont
@@ -109,14 +110,16 @@ class TextRenderer:
 TEXT = TextRenderer()
 
 
-def draw_rois(frame, zones, lines, zone_rules=None, line_rules=None, now=None):
+def draw_rois(frame, zones, lines, rules=None, now=None, color_cfg=None):
     now = now or time.time()
     h, w = frame.shape[:2]
-    zone_state = {r.id: r for r in (zone_rules or [])}
-    line_state = {r.id: r for r in (line_rules or [])}
+    zone_state = {r.id: r for r in (rules.zone_rules if rules else [])}
+    color_state = {r.id: r for r in (rules.color_rules if rules else [])}
+    line_state = {r.id: r for r in (rules.line_rules if rules else [])}
+    default_hsv = (color_cfg or {}).get("target_hsv") or DEFAULT_RED_HSV
     alert_polys = []
     for z in zones:
-        rule = zone_state.get(z["id"])
+        rule = zone_state.get(z["id"]) or color_state.get(z["id"])
         if rule is not None and rule.alert_until > now and len(z["points"]) >= 3:
             alert_polys.append(np.round(geo.to_px(z["points"], w, h)).astype(np.int32))
     if alert_polys:
@@ -127,14 +130,31 @@ def draw_rois(frame, zones, lines, zone_rules=None, line_rules=None, now=None):
         pts = np.round(geo.to_px(z["points"], w, h)).astype(np.int32)
         if len(pts) < 3:
             continue
-        rule = zone_state.get(z["id"])
-        alert = rule is not None and rule.alert_until > now
-        cv2.polylines(frame, [pts], True, RED, 3 if alert else 2, cv2.LINE_AA)
-        label = z.get("name") or f"금지구역 {z['id']}"
-        if rule is not None and rule.occ > 0.01:
-            label += f" {rule.occ:.0%}"
         top = pts[np.argmin(pts[:, 1])]
-        TEXT.put(frame, label, (top[0], top[1] - 4), 15, WHITE, RED, anchor="lb")
+        if z.get("mode", "color") == "motion":
+            rule = zone_state.get(z["id"])
+            alert = rule is not None and rule.alert_until > now
+            cv2.polylines(frame, [pts], True, RED, 3 if alert else 2, cv2.LINE_AA)
+            label = (z.get("name") or f"움직임 {z['id']}") + " [움직임]"
+            if rule is not None and rule.occ > 0.01:
+                label += f" {rule.occ:.0%}"
+            TEXT.put(frame, label, (top[0], top[1] - 4), 15, WHITE, RED, anchor="lb")
+            continue
+        rule = color_state.get(z["id"])
+        target = z.get("color_hsv") or default_hsv
+        swatch = hsv_to_bgr(target)
+        lit = rule is not None and rule.lit
+        alert = rule is not None and rule.alert_until > now
+        cv2.polylines(frame, [pts], True, swatch, 4 if (lit or alert) else 2, cv2.LINE_AA)
+        if not lit:
+            cv2.polylines(frame, [pts], True, WHITE, 1, cv2.LINE_AA)
+        label = z.get("name") or f"빨간불 {z['id']}"
+        if rule is not None:
+            label += f" {rule.ratio:.0%}" + (" ON" if lit else "")
+        tw, th = TEXT.put(frame, label, (top[0] + 16, top[1] - 4), 14, WHITE, (40, 40, 40), anchor="lb")
+        sx, sy = int(top[0]), int(top[1] - 4 - th)
+        cv2.rectangle(frame, (sx, sy), (sx + 14, sy + th), swatch, -1)
+        cv2.rectangle(frame, (sx, sy), (sx + 14, sy + th), WHITE, 1)
     for ln in lines:
         p1 = (ln["p1"][0] * w, ln["p1"][1] * h)
         p2 = (ln["p2"][0] * w, ln["p2"][1] * h)

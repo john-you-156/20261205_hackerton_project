@@ -3,9 +3,10 @@ import os
 import secrets
 import threading
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import colorchooser, filedialog, messagebox, ttk
 
 from ..capture import probe_devices
+from ..colorutil import DEFAULT_RED_HSV, hsv_to_bgr, hsv_to_hex, rgb_to_hsv
 from ..notifier import NtfyClient, TelegramClient
 from ..paths import resource
 
@@ -171,7 +172,15 @@ class SettingsDialog(_Modal):
         super().__init__(parent, "설정")
         self.cfg = cfg
         d, a, rec, n = cfg["detect"], cfg["alarm"], cfg["record"], cfg["notify"]
+        col = cfg["color"]
+        self.color_hsv = list(col.get("target_hsv") or DEFAULT_RED_HSV)
         self.v = {
+            "c_h_tol": tk.IntVar(value=int(col["h_tol"])),
+            "c_s_tol": tk.IntVar(value=int(col["s_tol"])),
+            "c_v_tol": tk.IntVar(value=int(col["v_tol"])),
+            "c_ratio": tk.IntVar(value=int(round(col["ratio"] * 100))),
+            "c_hold": tk.DoubleVar(value=col["hold_sec"]),
+            "c_ignore": tk.BooleanVar(value=bool(col["ignore_initial"])),
             "sensitivity": tk.IntVar(value=int(d["sensitivity"])),
             "zone_occupancy": tk.IntVar(value=int(round(d["zone_occupancy"] * 100))),
             "zone_hold_sec": tk.DoubleVar(value=d["zone_hold_sec"]),
@@ -205,7 +214,8 @@ class SettingsDialog(_Modal):
         outer.pack(fill="both", expand=True)
         nb = ttk.Notebook(outer)
         nb.pack(fill="both", expand=True)
-        nb.add(self._tab_detect(nb), text="감지")
+        nb.add(self._tab_color(nb), text="빨간불 감지")
+        nb.add(self._tab_detect(nb), text="통과선·움직임")
         nb.add(self._tab_alarm(nb), text="경보·녹화")
         nb.add(self._tab_notify(nb), text="휴대폰 전송")
         bottom = ttk.Frame(outer)
@@ -227,6 +237,45 @@ class SettingsDialog(_Modal):
     def _spin(self, key, lo, hi, step, width=7):
         return lambda p: ttk.Spinbox(p, from_=lo, to=hi, increment=step, textvariable=self.v[key], width=width)
 
+    def _tab_color(self, nb):
+        f = ttk.Frame(nb, padding=12)
+
+        def swatch_row(p):
+            box = ttk.Frame(p)
+            self.swatch = tk.Label(box, text="      ", bg=hsv_to_hex(self.color_hsv), relief="solid", bd=1)
+            self.swatch.pack(side="left")
+            self.swatch_txt = ttk.Label(box, text="")
+            self.swatch_txt.pack(side="left", padx=6)
+            ttk.Button(box, text="색상표에서 고르기", command=self._choose_color).pack(side="left", padx=2)
+            ttk.Button(box, text="기본 빨강", command=lambda: self._set_color(list(DEFAULT_RED_HSV))).pack(side="left")
+            return box
+
+        self._row(f, 0, "기본 감지 색", swatch_row)
+        self._set_color(self.color_hsv)
+        ttk.Label(f, foreground="#555", justify="left",
+                  text="현장 경고등 색은 메인 화면의 '색상 추출(스포이드)'로 불이 켜졌을 때 찍는 것이 가장 정확합니다.").grid(
+            row=1, column=0, columnspan=3, sticky="w", pady=(0, 8))
+        self._row(f, 2, "색상(H) 허용 범위 ±", self._spin("c_h_tol", 1, 40, 1), "넓히면 주황·분홍도 인정")
+        self._row(f, 3, "채도 허용", self._spin("c_s_tol", 0, 200, 5), "불빛이 하얗게 번지면 늘리기")
+        self._row(f, 4, "밝기 허용", self._spin("c_v_tol", 0, 200, 5), "어둡게 찍히면 늘리기")
+        self._row(f, 5, "불 켜짐 기준(%)", self._spin("c_ratio", 1, 90, 1), "박스 면적 중 같은 색 비율")
+        self._row(f, 6, "켜짐 지속 시간(초)", self._spin("c_hold", 0.0, 5, 0.1), "깜빡임은 0.6초 안이면 계속 켜진 것으로 봄")
+        self._row(f, 7, "이미 켜져 있던 불 무시", lambda p: ttk.Checkbutton(p, variable=self.v["c_ignore"]),
+                  "감시 시작 때 켜져 있던 불은 꺼졌다 다시 켜질 때만 경보")
+        return f
+
+    def _set_color(self, hsv):
+        self.color_hsv = [int(v) for v in hsv]
+        if hasattr(self, "swatch"):
+            self.swatch.configure(bg=hsv_to_hex(self.color_hsv))
+            self.swatch_txt.configure(text="H {} S {} V {}".format(*self.color_hsv))
+
+    def _choose_color(self):
+        b, g, r = hsv_to_bgr(self.color_hsv)
+        rgb, _hex = colorchooser.askcolor(color=f"#{r:02x}{g:02x}{b:02x}", parent=self, title="감지할 불빛 색")
+        if rgb:
+            self._set_color(rgb_to_hsv(rgb))
+
     def _tab_detect(self, nb):
         f = ttk.Frame(nb, padding=12)
         sens_lbl = tk.StringVar(value=str(self.v["sensitivity"].get()))
@@ -242,8 +291,8 @@ class SettingsDialog(_Modal):
             return box
 
         self._row(f, 0, "움직임 민감도", scale, "높을수록 작은 변화도 감지")
-        self._row(f, 1, "금지구역 경보 기준(%)", self._spin("zone_occupancy", 2, 80, 1), "구역 면적 중 움직임 비율")
-        self._row(f, 2, "금지구역 지속 시간(초)", self._spin("zone_hold_sec", 0.1, 5, 0.1), "이 시간 이상 머물면 경보")
+        self._row(f, 1, "움직임 ROI 경보 기준(%)", self._spin("zone_occupancy", 2, 80, 1), "감지 방식이 '움직임'인 ROI 만")
+        self._row(f, 2, "움직임 ROI 지속 시간(초)", self._spin("zone_hold_sec", 0.1, 5, 0.1), "이 시간 이상 머물면 경보")
         self._row(f, 3, "통과선 반응 기준(%)", self._spin("line_occupancy", 5, 80, 1), "선 위 띠 면적 중 움직임 비율")
         self._row(f, 4, "꼬리물기 판정 간격(초)", self._spin("tailgate_sec", 0.3, 5, 0.1), "같은 방향 연속 통과 간격")
         self._row(f, 5, "한 사람으로 묶는 끊김(초)", self._spin("gap_merge_sec", 0.05, 1, 0.05))
@@ -251,7 +300,7 @@ class SettingsDialog(_Modal):
         self._row(f, 7, "시작 시 배경 학습(초)", self._spin("warmup_sec", 1, 30, 1))
         model_ok = os.path.exists(resource("models", "yolov8n.onnx"))
         ai_hint = "모델 있음" if model_ok else "models/yolov8n.onnx 없음 → README 참고"
-        self._row(f, 8, "AI 사람 확인(금지구역)", lambda p: ttk.Checkbutton(p, variable=self.v["use_ai"]), ai_hint)
+        self._row(f, 8, "AI 사람 확인(움직임 ROI)", lambda p: ttk.Checkbutton(p, variable=self.v["use_ai"]), ai_hint)
         return f
 
     def _tab_alarm(self, nb):
@@ -374,6 +423,14 @@ class SettingsDialog(_Modal):
     def ok(self):
         c = self.cfg
         d, a, rec, n = c["detect"], c["alarm"], c["record"], c["notify"]
+        col = c["color"]
+        col["target_hsv"] = list(self.color_hsv)
+        col["h_tol"] = max(1, min(89, self._get("c_h_tol", int, col["h_tol"])))
+        col["s_tol"] = max(0, self._get("c_s_tol", int, col["s_tol"]))
+        col["v_tol"] = max(0, self._get("c_v_tol", int, col["v_tol"]))
+        col["ratio"] = max(1, self._get("c_ratio", int, int(col["ratio"] * 100))) / 100.0
+        col["hold_sec"] = max(0.0, self._get("c_hold", float, col["hold_sec"]))
+        col["ignore_initial"] = bool(self.v["c_ignore"].get())
         d["sensitivity"] = max(1, min(100, self._get("sensitivity", int, d["sensitivity"])))
         d["zone_occupancy"] = self._get("zone_occupancy", int, int(d["zone_occupancy"] * 100)) / 100.0
         d["zone_hold_sec"] = self._get("zone_hold_sec", float, d["zone_hold_sec"])

@@ -1,11 +1,13 @@
 """무단통과 판정 규칙.
 
-1) 금지구역(빨강) : 게이트 본체 위·옆 펜스 등 사람이 지나가면 안 되는 곳에 움직임이
-                    일정 시간 이상 있으면 '뛰어넘기·우회 의심'.
-2) 통과선(노랑)   : 게이트 통로를 가로지르는 선. 선 위 띠와 양옆(A/B) 띠의 움직임 순서로
+1) 빨간불 ROI 박스 : 게이트 경고등(무단통과 시 빨갛게 켜지는 표시등)을 박스로 지정.
+                    박스 안에 지정한 색(기본 빨강, 현장에서 색상 추출로 변경)이 일정 비율 이상
+                    켜지면 '경고등 감지'. 감시 시작 때 이미 켜져 있던 불은 무시한다.
+2) 통과선(노랑)     : 게이트 통로를 가로지르는 선. 선 위 띠와 양옆(A/B) 띠의 움직임 순서로
                     통과 방향을 판단한다.
                     - 같은 방향 통과가 짧은 간격으로 두 번 → '꼬리물기 의심'
-                    - 허용하지 않은 방향으로 통과 → '역방향 통과'
+                    - (선택) 허용하지 않은 방향으로 통과 → '역방향 통과'
+3) (선택) 움직임 ROI : ROI 감지 방식을 '움직임'으로 바꾸면 사람이 들어가면 안 되는 곳의 침입 감지.
 
 움직임은 배경차분(MOG2)으로 구한다. CPU 가 약한 L540 에서도 돌도록 판정은 축소 영상에서 한다.
 """
@@ -16,8 +18,10 @@ import cv2
 import numpy as np
 
 from . import geometry as geo
+from .colorutil import DEFAULT_RED_HSV, color_bounds, color_mask
 
 EVENT_KINDS = {
+    "color": "빨간불 감지 (게이트 경고등)",
     "zone": "금지구역 침입 (뛰어넘기·우회 의심)",
     "tailgate": "꼬리물기 의심 (연속 통과)",
     "reverse": "역방향 통과",
@@ -108,6 +112,92 @@ class ZoneRule:
 
     def reject(self, t):
         self.next_check = t + 0.5
+
+
+class ColorRule:
+    """ROI 박스 안에 지정 색 불빛이 켜졌는지(색 비율) 판정."""
+
+    BLINK_GAP = 0.6  # 이보다 짧게 꺼졌다 켜지면(깜빡임) 한 번의 점등으로 본다
+
+    def __init__(self, zone, work_w, work_h, color_cfg, params):
+        self.zone = zone
+        self.id = zone["id"]
+        self.name = zone.get("name") or f"빨간불 {self.id}"
+        pts = np.round(geo.to_px(zone["points"], work_w, work_h)).astype(np.int32)
+        x, y, w, h = cv2.boundingRect(pts)
+        x1, y1 = max(0, x), max(0, y)
+        x2, y2 = min(work_w, x + w), min(work_h, y + h)
+        self.rect = (x1, y1, x2, y2)
+        full = geo.poly_mask(zone["points"], work_w, work_h)
+        self.mask = full[y1:y2, x1:x2]
+        self.area = float(cv2.countNonZero(self.mask)) if self.mask.size else 0.0
+        self.target = list(zone.get("color_hsv") or color_cfg.get("target_hsv") or DEFAULT_RED_HSV)
+        self.custom_color = bool(zone.get("color_hsv"))
+        self.bounds = color_bounds(self.target, color_cfg.get("h_tol", 12), color_cfg.get("s_tol", 90),
+                                   color_cfg.get("v_tol", 90))
+        self.thr = float(color_cfg.get("ratio", 0.08))
+        self.hold = float(color_cfg.get("hold_sec", 0.2))
+        self.ignore_initial = bool(color_cfg.get("ignore_initial", True))
+        self.cooldown = float(params["cooldown_sec"])
+        self.first = True
+        self.lit = False
+        self.start = None
+        self.off_since = None
+        self.fired = False
+        self.last_fire = -1e9
+        self.ratio = 0.0
+        self.alert_until = 0.0
+
+    def measure(self, work):
+        x1, y1, x2, y2 = self.rect
+        if self.area <= 0 or x2 <= x1 or y2 <= y1:
+            return 0.0
+        m = color_mask(work[y1:y2, x1:x2], self.bounds)
+        return float(cv2.countNonZero(cv2.bitwise_and(m, self.mask))) / self.area
+
+    def update(self, work, t):
+        self.ratio = self.measure(work)
+        lit = self.ratio >= self.thr
+        if self.first:
+            self.first = False
+            if lit and self.ignore_initial:
+                self.fired = True  # 처음부터 켜져 있던 불: 한 번 꺼졌다 다시 켜질 때만 경보
+        if lit:
+            self.lit = True
+            self.off_since = None
+            if self.start is None:
+                self.start = t
+            if not self.fired and t - self.start >= self.hold and t - self.last_fire >= self.cooldown:
+                return {
+                    "type": "color",
+                    "rule": "color",
+                    "rule_id": self.id,
+                    "name": self.name,
+                    "detail": f"지정 색 일치 {self.ratio:.0%} ({t - self.start:.1f}초 지속)",
+                    "needs_ai": False,
+                }
+        elif self.ratio < self.thr * 0.5:
+            self.lit = False
+            # 깜빡이는 경고등은 짧게 꺼져도 같은 불로 본다
+            if self.off_since is None:
+                self.off_since = t
+            elif t - self.off_since >= self.BLINK_GAP:
+                self.start = None
+                self.fired = False
+        return None
+
+    def accept(self, t):
+        self.fired = True
+        self.last_fire = t
+        self.alert_until = t + 3.0
+
+    def silence(self, _t):
+        """감시 대기 중 켜진 불은 기준 상태로 보고 경보하지 않는다."""
+        if self.ignore_initial:
+            self.fired = True
+
+    def reject(self, _t):
+        pass
 
 
 class _Band:
@@ -288,15 +378,25 @@ class LineRule:
 class RuleEngine:
     """ROI 목록으로 규칙을 만들고 매 프레임 판정한다."""
 
-    def __init__(self, zones, lines, det_size, params):
+    def __init__(self, zones, lines, det_size, params, work_size=None, color_cfg=None):
         self.det_w, self.det_h = det_size
         self.params = params
-        self.zone_rules = [ZoneRule(z, self.det_w, self.det_h, params) for z in zones if len(z.get("points", [])) >= 3]
+        work_w, work_h = work_size or (self.det_w * 2, self.det_h * 2)
+        valid = [z for z in zones if len(z.get("points", [])) >= 3]
+        self.zone_rules = [ZoneRule(z, self.det_w, self.det_h, params) for z in valid if z.get("mode") == "motion"]
+        self.color_rules = [ColorRule(z, work_w, work_h, color_cfg or {}, params)
+                            for z in valid if z.get("mode", "color") != "motion"]
         self.line_rules = [LineRule(ln, self.det_w, self.det_h, params) for ln in lines]
 
-    def update(self, fg, t=None):
+    def update(self, fg, t=None, work=None):
         t = time.time() if t is None else t
         out = []
+        if work is not None:
+            for rule in self.color_rules:
+                ev = rule.update(work, t)
+                if ev:
+                    ev["_rule_obj"] = rule
+                    out.append(ev)
         for rule in self.zone_rules:
             ev = rule.update(fg, t)
             if ev:
