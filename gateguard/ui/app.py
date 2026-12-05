@@ -1,0 +1,680 @@
+"""메인 화면."""
+import os
+import queue
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+from tkinter import messagebox, simpledialog, ttk
+
+import cv2
+import numpy as np
+from PIL import Image, ImageTk
+
+from .. import APP_TITLE, __version__, demo
+from .. import geometry as geo
+from ..capture import MODE_LABELS
+from ..config import Config
+from ..paths import data_dir
+from ..pipeline import Monitor
+from .dialogs import SettingsDialog, SourceDialog
+
+DARK = "#1f2430"
+BTN = {"bg": "#2f3646", "fg": "white", "activebackground": "#465066", "activeforeground": "white",
+       "relief": "flat", "bd": 0, "padx": 10, "pady": 6, "cursor": "hand2"}
+
+HINTS = {
+    "view": "ROI 위에서 마우스 오른쪽 클릭 → 이름 변경 / 허용 방향 / 삭제   |   Space: 알람 해제",
+    "zone": "금지구역: 꼭짓점을 차례로 클릭 → 더블클릭·Enter·오른쪽 클릭으로 완료 (Esc 취소)",
+    "line": "통과선: 통로를 가로질러 드래그(또는 두 점 클릭). A쪽→B쪽이 통과 방향 기준이 됩니다 (Esc 취소)",
+    "calib": "화면 보정: CCTV 화면(또는 분할화면 한 칸)의 네 모서리를 클릭 (Esc 취소)",
+}
+
+
+def open_path(path):
+    if not path or not os.path.exists(path):
+        return False
+    if sys.platform.startswith("win"):
+        os.startfile(path)  # noqa: S606 - 사용자가 고른 녹화 파일 열기
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", path])
+    else:
+        subprocess.Popen(["xdg-open", path])
+    return True
+
+
+class GateGuardApp:
+    def __init__(self, root, config, start_demo=False):
+        self.root = root
+        self.config = config
+        self.ui_q = queue.Queue()
+        self.monitor = Monitor(config, ui_queue=self.ui_q)
+        self.mode = "view"
+        self.draft = []
+        self.mouse = None
+        self.press_xy = None
+        self.view = None  # (scale, ox, oy, w, h)
+        self.photo = None
+        self.last_disp = -1
+        self.events = []
+        self.banner_until = 0.0
+        self.banner_text = ""
+        self.blink = False
+        self.connecting = False
+        self._status_t = 0.0
+
+        root.title(f"{APP_TITLE}  v{__version__}")
+        root.geometry("1280x760")
+        root.minsize(980, 600)
+        root.configure(bg=DARK)
+        self._build()
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
+        root.bind("<space>", lambda _e: self.ack_alarm())
+        root.bind("<Escape>", lambda _e: self.cancel_draw())
+        root.bind("<Return>", lambda _e: self.finish_zone())
+        self.monitor.start()
+        root.after(30, self._tick)
+        root.after(400, self._blink)
+        if start_demo:
+            root.after(300, self.setup_demo)
+        elif self.config["source"].get("mode") == "file" and self.config["source"].get("file"):
+            root.after(200, lambda: self.connect(self.config["source"]))
+        else:
+            root.after(300, self.choose_source)
+
+    # ------------------------------------------------------------------ 화면 구성
+    def _build(self):
+        bar = tk.Frame(self.root, bg=DARK)
+        bar.pack(side="top", fill="x")
+
+        def button(text, cmd, **kw):
+            opts = dict(BTN)
+            opts.update(kw)
+            b = tk.Button(bar, text=text, command=cmd, **opts)
+            b.pack(side="left", padx=3, pady=6)
+            return b
+
+        button("영상 소스", self.choose_source)
+        self.btn_arm = button("▶ 감시 시작", self.toggle_arm, bg="#16803c", activebackground="#1ea34d")
+        tk.Frame(bar, width=14, bg=DARK).pack(side="left")
+        self.calib_btn = tk.Menubutton(bar, text="화면 보정 ▾", **{k: v for k, v in BTN.items() if k != "cursor"})
+        calib_menu = tk.Menu(self.calib_btn, tearoff=0)
+        calib_menu.add_command(label="4점 보정 시작 (모니터/분할화면 모서리 지정)", command=self.start_calib)
+        calib_menu.add_command(label="보정 해제", command=self.clear_calib)
+        self.calib_btn.configure(menu=calib_menu)
+        self.calib_btn.pack(side="left", padx=3, pady=6)
+        button("■ 금지구역 그리기", lambda: self.set_mode("zone"), fg="#ff8a8a")
+        button("━ 통과선 그리기", lambda: self.set_mode("line"), fg="#ffd84d")
+        button("ROI 전체 삭제", self.clear_rois)
+        tk.Frame(bar, width=14, bg=DARK).pack(side="left")
+        button("시험 경보", self.test_alarm)
+        button("설정", self.open_settings)
+        button("녹화 폴더", lambda: open_path(data_dir("records")))
+
+        main = tk.Frame(self.root, bg=DARK)
+        main.pack(side="top", fill="both", expand=True)
+        left = tk.Frame(main, bg="black")
+        left.pack(side="left", fill="both", expand=True, padx=(6, 3), pady=(0, 6))
+        self.canvas = tk.Canvas(left, bg="black", highlightthickness=0, cursor="crosshair")
+        self.canvas.pack(fill="both", expand=True)
+        self.img_item = self.canvas.create_image(0, 0, anchor="nw")
+        self.placeholder = self.canvas.create_text(
+            20, 20, anchor="nw", fill="#9aa3b5", font=("", 14),
+            text="영상 소스를 연결하세요  (상단 '영상 소스' 버튼)")
+        self.banner = tk.Label(left, text="", bg="#d11f1f", fg="white", font=("", 18, "bold"), pady=8)
+        c = self.canvas
+        c.bind("<Button-1>", self.on_press)
+        c.bind("<B1-Motion>", self.on_drag)
+        c.bind("<ButtonRelease-1>", self.on_release)
+        c.bind("<Double-Button-1>", self.on_double)
+        c.bind("<Motion>", self.on_motion)
+        c.bind("<Button-3>", self.on_right)
+
+        side = tk.Frame(main, bg="#eef0f4", width=320)
+        side.pack(side="right", fill="y", padx=(3, 6), pady=(0, 6))
+        side.pack_propagate(False)
+        self.btn_ack = tk.Button(side, text="알람 해제 (Space)", command=self.ack_alarm, bg="#7a1c1c", fg="white",
+                                 activebackground="#b32626", activeforeground="white", relief="flat",
+                                 font=("", 13, "bold"), pady=8, cursor="hand2")
+        self.btn_ack.pack(fill="x", pady=(0, 6))
+
+        st = ttk.LabelFrame(side, text="상태", padding=6)
+        st.pack(fill="x")
+        self.lbl_status = ttk.Label(st, text="", justify="left")
+        self.lbl_status.pack(anchor="w")
+        cnt = ttk.LabelFrame(side, text="통과 집계", padding=6)
+        cnt.pack(fill="x", pady=(6, 0))
+        self.lbl_counts = ttk.Label(cnt, text="통과선 없음", justify="left")
+        self.lbl_counts.pack(anchor="w")
+
+        evf = ttk.LabelFrame(side, text="경보 이벤트 (더블클릭: 사진)", padding=6)
+        evf.pack(fill="both", expand=True, pady=(6, 0))
+        self.ev_list = tk.Listbox(evf, height=10, activestyle="none", selectbackground="#ffcc66",
+                                  selectforeground="black")
+        sb = ttk.Scrollbar(evf, orient="vertical", command=self.ev_list.yview)
+        self.ev_list.configure(yscrollcommand=sb.set)
+        self.ev_list.pack(side="top", fill="both", expand=True)
+        self.ev_list.bind("<Double-Button-1>", lambda _e: self.open_selected("snapshot"))
+        row = ttk.Frame(evf)
+        row.pack(fill="x", pady=(4, 0))
+        ttk.Button(row, text="사진 보기", command=lambda: self.open_selected("snapshot")).pack(side="left")
+        ttk.Button(row, text="영상 보기", command=lambda: self.open_selected("clip")).pack(side="left", padx=4)
+
+        logf = ttk.LabelFrame(side, text="로그", padding=4)
+        logf.pack(fill="x", pady=(6, 0))
+        self.log_text = tk.Text(logf, height=7, wrap="word", font=("", 8), state="disabled", bg="#f6f6f6")
+        self.log_text.pack(fill="x")
+
+        self.hint = tk.Label(self.root, text=HINTS["view"], anchor="w", bg="#11141b", fg="#c9d1e0", padx=8)
+        self.hint.pack(side="bottom", fill="x")
+
+    # ------------------------------------------------------------------ 소스
+    def choose_source(self):
+        if self.mode != "view":
+            self.cancel_draw()
+        res = SourceDialog(self.root, self.config["source"], on_demo=True).show()
+        if not res:
+            return
+        if res.get("demo"):
+            self.setup_demo()
+            return
+        src = dict(self.config["source"])
+        src.update(res)
+        self.connect(src)
+
+    def connect(self, src):
+        if self.connecting:
+            return
+        self.config["source"] = src
+        self.config.save()
+        self.connecting = True
+        self.canvas.itemconfigure(self.placeholder, text=f"{MODE_LABELS.get(src['mode'], '')} 연결 중…")
+
+        def work():
+            ok = self.monitor.set_source(src)
+            self.root.after(0, lambda: self._connected(ok))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _connected(self, ok):
+        self.connecting = False
+        if ok:
+            self.canvas.itemconfigure(self.placeholder, text="")
+            return
+        self.canvas.itemconfigure(self.placeholder,
+                                  text="영상 소스를 열 수 없습니다. '영상 소스'에서 장치 번호/파일을 확인하세요.")
+        messagebox.showerror(
+            "영상 소스",
+            "영상을 열 수 없습니다.\n\n- USB 카메라/캡처보드가 꽂혀 있는지\n- 다른 프로그램(카메라 앱 등)이 쓰고 있지 않은지\n"
+            "- 장치 번호(0, 1, 2…)를 바꿔 보세요", parent=self.root)
+
+    def setup_demo(self):
+        path = os.path.join(data_dir("demo"), "demo_gate.mp4")
+        if not os.path.exists(path):
+            self.canvas.itemconfigure(self.placeholder, text="시연용 합성 영상 만드는 중…")
+            self.root.update_idletasks()
+            demo.make_demo_video(path)
+        self.cancel_draw()
+        has_rois = bool(self.config["zones"] or self.config["lines"])
+        if not has_rois or messagebox.askyesno("시연 모드", "기존 ROI 를 시연용 ROI 로 바꿀까요?", parent=self.root):
+            demo.apply_preset(self.config)
+            self.config.save()
+            self.monitor.calib_changed()
+            self.monitor.rois_changed()
+        src = dict(self.config["source"])
+        src.update({"mode": "file", "file": path, "loop": True})
+        self.connect(src)
+        self.log("시연 모드: 합성 개찰구 영상 (꼬리물기·역방향·뛰어넘기 장면 포함)")
+
+    # ------------------------------------------------------------------ 감시
+    def toggle_arm(self):
+        if not self.monitor.armed:
+            if not self.config["zones"] and not self.config["lines"]:
+                messagebox.showinfo("감시 시작", "먼저 '금지구역' 또는 '통과선'을 하나 이상 그려 주세요.", parent=self.root)
+                return
+            if not self.monitor.notifier.enabled:
+                self.log("휴대폰 전송이 꺼져 있습니다. (설정 → 휴대폰 전송)")
+            self.monitor.arm(True)
+            self.btn_arm.configure(text="■ 감시 중지", bg="#a12a2a", activebackground="#c53434")
+        else:
+            self.monitor.arm(False)
+            self.btn_arm.configure(text="▶ 감시 시작", bg="#16803c", activebackground="#1ea34d")
+
+    def ack_alarm(self):
+        self.monitor.ack_alarm()
+        self.banner_until = 0.0
+        self.banner.place_forget()
+
+    def test_alarm(self):
+        if self.monitor.get_display()[0] is None:
+            messagebox.showinfo("시험 경보", "영상이 들어온 뒤에 시험할 수 있습니다.", parent=self.root)
+            return
+        self.monitor.fire_test_event()
+
+    def open_settings(self):
+        cfg = self.config.snapshot()
+        old_width = cfg.get("work_width")
+        res = SettingsDialog(self.root, cfg).show()
+        if not res:
+            return
+        for key in ("detect", "alarm", "record", "notify", "work_width"):
+            self.config[key] = res[key]
+        self.config.save()
+        self.monitor.reload_settings()
+        if res.get("work_width") != old_width:
+            self.monitor.calib_changed()
+        self.log("설정 저장됨")
+
+    # ------------------------------------------------------------------ ROI 그리기
+    def set_mode(self, mode):
+        if self.monitor.get_display()[0] is None:
+            messagebox.showinfo("ROI", "영상이 들어온 뒤에 그릴 수 있습니다.", parent=self.root)
+            return
+        self.cancel_draw()
+        self.mode = mode
+        self.hint.configure(text=HINTS[mode], bg="#3b2f0b" if mode != "calib" else "#0b3b22")
+
+    def cancel_draw(self):
+        if self.mode == "calib":
+            self.monitor.view_raw = False
+            self.monitor.calib_preview = []
+        self.mode = "view"
+        self.draft = []
+        self.press_xy = None
+        self.canvas.delete("draft")
+        self.hint.configure(text=HINTS["view"], bg="#11141b")
+
+    def start_calib(self):
+        if self.monitor.get_display()[0] is None:
+            messagebox.showinfo("화면 보정", "영상이 들어온 뒤에 보정할 수 있습니다.", parent=self.root)
+            return
+        if self.config["zones"] or self.config["lines"]:
+            ans = messagebox.askyesnocancel(
+                "화면 보정", "보정 영역이 바뀌면 기존 ROI 위치가 어긋날 수 있습니다.\n\n"
+                "예: ROI 지우고 보정   /   아니오: ROI 유지하고 보정", parent=self.root)
+            if ans is None:
+                return
+            if ans:
+                self.config["zones"] = []
+                self.config["lines"] = []
+                self.config.save()
+                self.monitor.rois_changed()
+        self.set_mode("calib")
+        self.monitor.calib_preview = []
+        self.monitor.view_raw = True
+        self.last_disp = -1
+
+    def clear_calib(self):
+        self.config["calib"] = None
+        self.config.save()
+        self.monitor.calib_changed()
+        self.log("화면 보정 해제")
+
+    def clear_rois(self):
+        if not (self.config["zones"] or self.config["lines"]):
+            return
+        if messagebox.askyesno("ROI 삭제", "금지구역·통과선을 모두 지울까요?", parent=self.root):
+            self.config["zones"] = []
+            self.config["lines"] = []
+            self.config.save()
+            self.monitor.rois_changed()
+
+    def _to_norm(self, x, y):
+        if not self.view:
+            return None
+        s, ox, oy, w, h = self.view
+        nx = (x - ox) / (w * s)
+        ny = (y - oy) / (h * s)
+        if not (-0.02 <= nx <= 1.02 and -0.02 <= ny <= 1.02):
+            return None
+        return [min(1.0, max(0.0, round(nx, 4))), min(1.0, max(0.0, round(ny, 4)))]
+
+    def _to_canvas(self, p):
+        s, ox, oy, w, h = self.view
+        return ox + p[0] * w * s, oy + p[1] * h * s
+
+    def on_press(self, e):
+        p = self._to_norm(e.x, e.y)
+        if p is None or self.mode == "view":
+            return
+        if self.mode == "zone":
+            self.draft.append(p)
+        elif self.mode == "line":
+            if not self.draft:
+                self.draft = [p]
+                self.press_xy = (e.x, e.y)
+            else:
+                self._finish_line(p)
+                return
+        elif self.mode == "calib":
+            self.draft.append(p)
+            self.monitor.calib_preview = list(self.draft)
+            if len(self.draft) == 4:
+                self._finish_calib()
+                return
+        self._redraw_draft()
+
+    def on_drag(self, e):
+        self.mouse = (e.x, e.y)
+        if self.mode == "line":
+            self._redraw_draft()
+
+    def on_release(self, e):
+        if self.mode != "line" or len(self.draft) != 1 or self.press_xy is None:
+            return
+        if abs(e.x - self.press_xy[0]) + abs(e.y - self.press_xy[1]) > 15:
+            p = self._to_norm(e.x, e.y)
+            if p is not None:
+                self._finish_line(p)
+        self.press_xy = None
+
+    def on_double(self, _e):
+        if self.mode == "zone":
+            self.finish_zone()
+
+    def on_motion(self, e):
+        self.mouse = (e.x, e.y)
+        if self.mode in ("zone", "line", "calib") and self.draft:
+            self._redraw_draft()
+
+    def on_right(self, e):
+        if self.mode == "zone":
+            self.finish_zone()
+            return
+        if self.mode != "view" or not self.view:
+            return
+        hit = self._hit_test(e.x, e.y)
+        if hit:
+            self._roi_menu(hit, e)
+
+    def finish_zone(self):
+        if self.mode != "zone":
+            return
+        pts = []
+        for p in self.draft:
+            if not pts or abs(p[0] - pts[-1][0]) + abs(p[1] - pts[-1][1]) > 0.003:
+                pts.append(p)
+        if len(pts) < 3:
+            messagebox.showinfo("금지구역", "꼭짓점을 3개 이상 찍어 주세요.", parent=self.root)
+            return
+        zid = self.config.next_id("zones")
+        self.config["zones"] = self.config["zones"] + [{"id": zid, "name": f"금지구역 {zid}", "points": pts}]
+        self.config.save()
+        self.monitor.rois_changed()
+        self.log(f"금지구역 {zid} 추가")
+        self.cancel_draw()
+
+    def _finish_line(self, p2):
+        p1 = self.draft[0]
+        if self.view:
+            s, _ox, _oy, w, h = self.view
+            if np.hypot((p2[0] - p1[0]) * w * s, (p2[1] - p1[1]) * h * s) < 12:
+                return
+        lid = self.config.next_id("lines")
+        self.config["lines"] = self.config["lines"] + [
+            {"id": lid, "name": f"통과선 {lid}", "p1": p1, "p2": p2, "allowed": "both"}]
+        self.config.save()
+        self.monitor.rois_changed()
+        self.log(f"통과선 {lid} 추가 (오른쪽 클릭으로 허용 방향 설정)")
+        self.cancel_draw()
+
+    def _finish_calib(self):
+        pts = geo.order_quad(self.draft).tolist()
+        self.config["calib"] = [[round(x, 4), round(y, 4)] for x, y in pts]
+        self.config.save()
+        self.monitor.view_raw = False
+        self.monitor.calib_preview = []
+        self.monitor.calib_changed()
+        self.log("화면 보정 완료")
+        self.mode = "view"
+        self.draft = []
+        self.canvas.delete("draft")
+        self.hint.configure(text=HINTS["view"], bg="#11141b")
+
+    def _redraw_draft(self):
+        c = self.canvas
+        c.delete("draft")
+        if not self.view or not self.draft:
+            return
+        pts = [self._to_canvas(p) for p in self.draft]
+        color = {"zone": "#ff4d4d", "line": "#ffd84d", "calib": "#33dd66"}.get(self.mode, "white")
+        if self.mouse and self.mode in ("zone", "line", "calib"):
+            pts_line = pts + [self.mouse]
+        else:
+            pts_line = pts
+        if len(pts_line) >= 2:
+            flat = [v for xy in pts_line for v in xy]
+            c.create_line(*flat, fill=color, width=2, dash=(6, 3), tags="draft")
+        for i, (x, y) in enumerate(pts):
+            c.create_oval(x - 5, y - 5, x + 5, y + 5, fill=color, outline="black", tags="draft")
+            if self.mode == "calib":
+                c.create_text(x + 10, y - 10, text=str(i + 1), fill=color, font=("", 12, "bold"), tags="draft")
+
+    def _hit_test(self, x, y):
+        for ln in reversed(self.config["lines"]):
+            a = self._to_canvas(ln["p1"])
+            b = self._to_canvas(ln["p2"])
+            if geo.dist_point_segment((x, y), a, b) <= 10:
+                return ("lines", ln["id"])
+        for z in reversed(self.config["zones"]):
+            poly = np.array([self._to_canvas(p) for p in z["points"]], np.float32)
+            if cv2.pointPolygonTest(poly, (float(x), float(y)), False) >= 0:
+                return ("zones", z["id"])
+        return None
+
+    def _roi_menu(self, hit, e):
+        kind, rid = hit
+        item = next((it for it in self.config[kind] if it["id"] == rid), None)
+        if item is None:
+            return
+        menu = tk.Menu(self.root, tearoff=0)
+        menu.add_command(label=item.get("name", ""), state="disabled")
+        menu.add_separator()
+        menu.add_command(label="이름 변경…", command=lambda: self._rename(kind, rid))
+        if kind == "lines":
+            var = tk.StringVar(value=item.get("allowed", "both"))
+            self._menu_var = var
+            for value, label in (("both", "양방향 허용 (꼬리물기만 감지)"), ("AtoB", "A→B 만 허용 (반대는 역방향 경보)"),
+                                 ("BtoA", "B→A 만 허용 (반대는 역방향 경보)")):
+                menu.add_radiobutton(label=label, value=value, variable=var,
+                                     command=lambda v=value: self._set_allowed(rid, v))
+        menu.add_separator()
+        menu.add_command(label="삭제", command=lambda: self._delete(kind, rid))
+        try:
+            menu.tk_popup(e.x_root, e.y_root)
+        finally:
+            menu.grab_release()
+
+    def _update_item(self, kind, rid, fn):
+        items = [dict(it) for it in self.config[kind]]
+        for it in items:
+            if it["id"] == rid:
+                fn(it)
+        self.config[kind] = items
+        self.config.save()
+        self.monitor.rois_changed()
+
+    def _rename(self, kind, rid):
+        item = next((it for it in self.config[kind] if it["id"] == rid), None)
+        if item is None:
+            return
+        name = simpledialog.askstring("이름 변경", "새 이름 (예: 3번 게이트, 장애인 통로)", initialvalue=item.get("name", ""),
+                                      parent=self.root)
+        if name:
+            self._update_item(kind, rid, lambda it: it.update(name=name.strip()))
+
+    def _set_allowed(self, rid, value):
+        self._update_item("lines", rid, lambda it: it.update(allowed=value))
+        self.log(f"통과선 {rid} 허용 방향: {value}")
+
+    def _delete(self, kind, rid):
+        if messagebox.askyesno("삭제", "이 ROI 를 삭제할까요?", parent=self.root):
+            self.config[kind] = [it for it in self.config[kind] if it["id"] != rid]
+            self.config.save()
+            self.monitor.rois_changed()
+
+    # ------------------------------------------------------------------ 주기 갱신
+    def _tick(self):
+        try:
+            self._drain_queue()
+            self._update_video()
+            now = time.time()
+            if now - self._status_t > 0.5:
+                self._status_t = now
+                self._update_status()
+        finally:
+            self.root.after(30, self._tick)
+
+    def _drain_queue(self):
+        for _ in range(50):
+            try:
+                item = self.ui_q.get_nowait()
+            except queue.Empty:
+                return
+            kind = item[0]
+            if kind == "event":
+                self._on_event(item[1])
+            elif kind == "clip":
+                for ev in self.events:
+                    if ev["id"] == item[1]:
+                        ev["clip"] = item[2]
+            elif kind == "log":
+                self.log(item[1], to_file=False)
+
+    def _on_event(self, ev):
+        self.events.insert(0, ev)
+        del self.events[300:]
+        stamp = time.strftime("%H:%M:%S", time.localtime(ev["t"]))
+        short = ev["kind"].split(" (")[0]
+        self.ev_list.insert(0, f"{stamp}  {short}  ·  {ev['name']}")
+        self.ev_list.itemconfigure(0, foreground="#b00020" if ev["type"] != "test" else "#555")
+        if self.ev_list.size() > 300:
+            self.ev_list.delete(300, "end")
+        self.banner_text = f"⚠ {short}  —  {ev['name']}   {stamp}"
+        self.banner_until = time.time() + max(4.0, float(self.config["alarm"].get("duration_sec", 6)))
+
+    def _update_video(self):
+        frame, did = self.monitor.get_display()
+        if frame is None or did == self.last_disp:
+            return
+        self.last_disp = did
+        cw = max(1, self.canvas.winfo_width())
+        ch = max(1, self.canvas.winfo_height())
+        h, w = frame.shape[:2]
+        s = min(cw / w, ch / h)
+        nw, nh = max(1, int(w * s)), max(1, int(h * s))
+        ox, oy = (cw - nw) // 2, (ch - nh) // 2
+        interp = cv2.INTER_AREA if s < 1 else cv2.INTER_LINEAR
+        rgb = cv2.cvtColor(cv2.resize(frame, (nw, nh), interpolation=interp), cv2.COLOR_BGR2RGB)
+        self.photo = ImageTk.PhotoImage(Image.fromarray(rgb))
+        self.canvas.itemconfigure(self.img_item, image=self.photo)
+        self.canvas.coords(self.img_item, ox, oy)
+        new_view = (s, ox, oy, w, h)
+        if new_view != self.view:
+            self.view = new_view
+            self._redraw_draft()
+        self.canvas.tag_raise("draft")
+
+    def _update_status(self):
+        m = self.monitor
+        src = m.source
+        n = self.config["notify"]
+        lines = [
+            f"소스: {src.describe() if src else '없음'}",
+            f"입력: {src.status if src else '-'}  ({src.fps:.0f}fps)" if src else "입력: -",
+            f"처리: {m.fps:.1f} fps   화면보정: {'적용' if self.config['calib'] else '없음'}",
+            f"감시: {'● 감시 중' if m.armed else '○ 대기'}",
+            f"AI 확인: {m.ai_status}",
+            f"전송: 텔레그램 {'ON' if n['telegram_enabled'] else 'OFF'} / ntfy {'ON' if n['ntfy_enabled'] else 'OFF'}",
+        ]
+        self.lbl_status.configure(text="\n".join(lines))
+        rules = m.rules.line_rules if m.rules else []
+        if rules:
+            self.lbl_counts.configure(text="\n".join(
+                f"{r.name}:  A→B {r.counts['AtoB']}   B→A {r.counts['BtoA']}" for r in rules))
+        else:
+            self.lbl_counts.configure(text="통과선 없음")
+
+    def _blink(self):
+        try:
+            active = self.monitor.alarm_active or time.time() < self.banner_until
+            if active and self.banner_text:
+                self.blink = not self.blink
+                self.banner.configure(text=self.banner_text, bg="#d11f1f" if self.blink else "#7a0e0e")
+                self.banner.place(relx=0, rely=0, relwidth=1)
+                self.btn_ack.configure(bg="#d11f1f" if self.blink else "#7a1c1c")
+            else:
+                self.banner.place_forget()
+                self.btn_ack.configure(bg="#7a1c1c")
+        finally:
+            self.root.after(400, self._blink)
+
+    # ------------------------------------------------------------------ 기타
+    def open_selected(self, key):
+        sel = self.ev_list.curselection()
+        if not sel or sel[0] >= len(self.events):
+            return
+        path = self.events[sel[0]].get(key, "")
+        if not open_path(path):
+            messagebox.showinfo("열기", "파일이 아직 없거나 저장되지 않았습니다." if key == "clip" else "사진 파일이 없습니다.",
+                                parent=self.root)
+
+    def log(self, msg, to_file=True):
+        if to_file:
+            self.monitor.log.info(msg)
+        line = f"{time.strftime('%H:%M:%S')} {msg}\n"
+        t = self.log_text
+        t.configure(state="normal")
+        t.insert("end", line)
+        if int(t.index("end-1c").split(".")[0]) > 300:
+            t.delete("1.0", "50.0")
+        t.see("end")
+        t.configure(state="disabled")
+
+    def on_close(self):
+        if self.monitor.armed and not messagebox.askyesno("종료", "감시 중입니다. 종료할까요?", parent=self.root):
+            return
+        try:
+            self.config.save()
+        except OSError:
+            pass
+        self.monitor.stop()
+        self.root.destroy()
+
+
+def _windows_tweaks(root):
+    if not sys.platform.startswith("win"):
+        return
+    try:
+        import tkinter.font as tkfont
+
+        for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkHeadingFont"):
+            tkfont.nametofont(name).configure(family="Malgun Gothic", size=10)
+    except tk.TclError:
+        pass
+    try:
+        root.state("zoomed")
+    except tk.TclError:
+        pass
+
+
+def run_app(start_demo=False):
+    if sys.platform.startswith("win"):
+        try:
+            import ctypes
+
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except (AttributeError, OSError):
+            pass
+    config = Config()
+    root = tk.Tk()
+    _windows_tweaks(root)
+    try:
+        style = ttk.Style(root)
+        if "vista" in style.theme_names():
+            style.theme_use("vista")
+    except tk.TclError:
+        pass
+    GateGuardApp(root, config, start_demo=start_demo)
+    root.mainloop()

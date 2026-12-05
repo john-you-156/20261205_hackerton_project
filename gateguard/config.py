@@ -1,0 +1,115 @@
+"""설정 파일(config.json) 읽기/쓰기."""
+import copy
+import json
+import os
+import threading
+
+from .paths import base_dir
+
+DEFAULTS = {
+    "source": {
+        # usb  : CCTV 모니터 화면을 USB 카메라로 촬영
+        # hdmi : CCTV 모니터 출력을 분배기 → HDMI 캡처보드로 입력
+        # file : 영상 파일 / RTSP URL (시연·테스트)
+        "mode": "usb",
+        "device": 0,
+        "width": 1280,
+        "height": 720,
+        "fourcc": "MJPG",
+        "file": "",
+        "loop": True,
+    },
+    # 4점 원근 보정(정규화 좌표, 원본 프레임 기준). None 이면 보정 없음
+    "calib": None,
+    "work_width": 960,
+    "zones": [],  # {"id": 1, "name": "금지구역 1", "points": [[x, y], ...]}
+    "lines": [],  # {"id": 1, "name": "통과선 1", "p1": [x, y], "p2": [x, y], "allowed": "both"}
+    "detect": {
+        "sensitivity": 55,        # 1~100, 높을수록 작은 변화도 움직임으로 봄
+        "zone_occupancy": 0.12,   # 금지구역 면적 중 움직임 비율 기준
+        "zone_hold_sec": 0.4,     # 기준 이상이 이 시간 이상 지속되면 경보
+        "line_occupancy": 0.22,   # 통과선 띠 면적 중 움직임 비율 기준
+        "tailgate_sec": 1.3,      # 같은 방향 연속 통과 간격이 이보다 짧으면 꼬리물기
+        "gap_merge_sec": 0.25,    # 이보다 짧은 끊김은 한 사람으로 봄
+        "cooldown_sec": 8,        # 같은 ROI·같은 유형 재경보 대기
+        "warmup_sec": 3,          # 시작 직후 배경 학습 시간
+        "use_ai": False,          # models/yolov8n.onnx 로 사람 여부 2차 확인
+        "ai_conf": 0.35,
+        "signal_lost_sec": 10,    # 영상 끊김 알림 기준
+    },
+    "record": {
+        "pre_sec": 5,
+        "post_sec": 5,
+        "fps": 12,
+    },
+    "alarm": {
+        "enabled": True,
+        "duration_sec": 6,
+        "tts": True,
+        "sound_file": "assets/alarm.wav",
+    },
+    "notify": {
+        "station_name": "OO역 개찰구",
+        "telegram_enabled": False,
+        "telegram_token": "",
+        "telegram_chat_id": "",
+        "ntfy_enabled": False,
+        "ntfy_server": "https://ntfy.sh",
+        "ntfy_topic": "",
+        "send_photo": True,
+        "send_video": True,
+        "notify_signal_lost": True,
+    },
+}
+
+
+def _merge(base, override):
+    out = copy.deepcopy(base)
+    if not isinstance(override, dict):
+        return out
+    for key, val in override.items():
+        if key in out and isinstance(out[key], dict) and isinstance(val, dict):
+            out[key] = _merge(out[key], val)
+        else:
+            out[key] = copy.deepcopy(val)
+    return out
+
+
+class Config:
+    def __init__(self, path=None):
+        self.path = path or os.path.join(base_dir(), "config.json")
+        self._lock = threading.RLock()
+        self.data = copy.deepcopy(DEFAULTS)
+        self.load()
+
+    def load(self):
+        with self._lock:
+            if os.path.exists(self.path):
+                try:
+                    with open(self.path, "r", encoding="utf-8") as f:
+                        self.data = _merge(DEFAULTS, json.load(f))
+                except (OSError, ValueError):
+                    self.data = copy.deepcopy(DEFAULTS)
+        return self
+
+    def save(self):
+        with self._lock:
+            tmp = self.path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.data, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, self.path)
+
+    def snapshot(self):
+        with self._lock:
+            return copy.deepcopy(self.data)
+
+    def __getitem__(self, key):
+        return self.data[key]
+
+    def __setitem__(self, key, value):
+        with self._lock:
+            self.data[key] = value
+
+    def next_id(self, kind):
+        items = self.data.get(kind, [])
+        return (max((it.get("id", 0) for it in items), default=0)) + 1

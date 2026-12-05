@@ -1,0 +1,399 @@
+"""영상 소스 선택 창 · 설정 창."""
+import os
+import secrets
+import threading
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+from ..capture import probe_devices
+from ..notifier import NtfyClient, TelegramClient
+from ..paths import resource
+
+RESOLUTIONS = ["640x480", "1280x720", "1920x1080"]
+DEFAULT_RES = {"usb": "1280x720", "hdmi": "1920x1080"}
+
+
+class _Modal(tk.Toplevel):
+    def __init__(self, parent, title):
+        super().__init__(parent)
+        self.title(title)
+        self.transient(parent)
+        self.resizable(False, False)
+        self.result = None
+        self.protocol("WM_DELETE_WINDOW", self.cancel)
+        self.bind("<Escape>", lambda _e: self.cancel())
+
+    def show(self):
+        self.update_idletasks()
+        par = self.master
+        x = par.winfo_rootx() + max(0, (par.winfo_width() - self.winfo_width()) // 2)
+        y = par.winfo_rooty() + max(0, (par.winfo_height() - self.winfo_height()) // 3)
+        self.geometry(f"+{x}+{y}")
+        self.grab_set()
+        self.focus_set()
+        self.wait_window(self)
+        return self.result
+
+    def cancel(self):
+        self.result = None
+        self.destroy()
+
+
+# ---------------------------------------------------------------------- 소스
+class SourceDialog(_Modal):
+    def __init__(self, parent, src_cfg, on_demo=None):
+        super().__init__(parent, "영상 소스 선택")
+        self.on_demo = on_demo
+        self.mode = tk.StringVar(value=src_cfg.get("mode", "usb"))
+        self.device = tk.StringVar(value=str(src_cfg.get("device", 0)))
+        res = f"{src_cfg.get('width', 1280)}x{src_cfg.get('height', 720)}"
+        self.res = tk.StringVar(value=res)
+        self.file = tk.StringVar(value=src_cfg.get("file", ""))
+        self.loop = tk.BooleanVar(value=bool(src_cfg.get("loop", True)))
+        self.probe_msg = tk.StringVar(value="")
+
+        body = ttk.Frame(self, padding=14)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text="CCTV 화면을 어떻게 받아올까요?", font=("", 12, "bold")).grid(
+            row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
+
+        options = [
+            ("usb", "① USB 카메라 모드", "CCTV 모니터 화면을 USB 카메라로 비춰서 받음 (설치 간단, 화질↓)"),
+            ("hdmi", "② HDMI 캡처 모드", "CCTV 모니터 출력을 HDMI 분배기 → 캡처보드로 받음 (화질↑)"),
+            ("file", "③ 영상 파일 / URL", "녹화 영상·RTSP 주소로 시험하거나 시연할 때"),
+        ]
+        r = 1
+        for value, title, desc in options:
+            ttk.Radiobutton(body, text=title, value=value, variable=self.mode,
+                            command=self._mode_changed).grid(row=r, column=0, columnspan=3, sticky="w")
+            ttk.Label(body, text="     " + desc, foreground="#555").grid(row=r + 1, column=0, columnspan=3, sticky="w")
+            r += 2
+
+        ttk.Separator(body).grid(row=r, column=0, columnspan=3, sticky="ew", pady=8)
+        r += 1
+        self.dev_frame = ttk.Frame(body)
+        self.dev_frame.grid(row=r, column=0, columnspan=3, sticky="ew")
+        ttk.Label(self.dev_frame, text="장치 번호").grid(row=0, column=0, sticky="w")
+        ttk.Combobox(self.dev_frame, textvariable=self.device, values=[str(i) for i in range(6)], width=5).grid(
+            row=0, column=1, sticky="w", padx=6)
+        ttk.Button(self.dev_frame, text="장치 검색", command=self._probe).grid(row=0, column=2, padx=4)
+        ttk.Label(self.dev_frame, text="해상도").grid(row=1, column=0, sticky="w", pady=(6, 0))
+        ttk.Combobox(self.dev_frame, textvariable=self.res, values=RESOLUTIONS, width=12).grid(
+            row=1, column=1, sticky="w", padx=6, pady=(6, 0))
+        ttk.Label(self.dev_frame, textvariable=self.probe_msg, foreground="#0a6").grid(
+            row=2, column=0, columnspan=4, sticky="w", pady=(6, 0))
+        r += 1
+        self.file_frame = ttk.Frame(body)
+        self.file_frame.grid(row=r, column=0, columnspan=3, sticky="ew", pady=(6, 0))
+        ttk.Label(self.file_frame, text="파일/URL").grid(row=0, column=0, sticky="w")
+        ttk.Entry(self.file_frame, textvariable=self.file, width=42).grid(row=0, column=1, padx=6)
+        ttk.Button(self.file_frame, text="찾아보기", command=self._browse).grid(row=0, column=2)
+        ttk.Checkbutton(self.file_frame, text="끝나면 처음부터 반복", variable=self.loop).grid(
+            row=1, column=1, sticky="w", pady=(4, 0))
+        ttk.Button(self.file_frame, text="시연용 합성 영상 + ROI 자동 설정", command=self._demo).grid(
+            row=2, column=1, sticky="w", pady=(4, 0))
+        r += 1
+        btns = ttk.Frame(body)
+        btns.grid(row=r, column=0, columnspan=3, sticky="e", pady=(14, 0))
+        ttk.Button(btns, text="연결", command=self.ok).pack(side="right", padx=4)
+        ttk.Button(btns, text="취소", command=self.cancel).pack(side="right")
+        self.bind("<Return>", lambda _e: self.ok())
+        self._mode_changed(initial=True)
+
+    def _mode_changed(self, initial=False):
+        mode = self.mode.get()
+        state_dev = "normal" if mode in ("usb", "hdmi") else "disabled"
+        state_file = "normal" if mode == "file" else "disabled"
+        for child in self.dev_frame.winfo_children():
+            try:
+                child.configure(state=state_dev)
+            except tk.TclError:
+                pass
+        for child in self.file_frame.winfo_children():
+            try:
+                child.configure(state=state_file)
+            except tk.TclError:
+                pass
+        if not initial and mode in DEFAULT_RES:
+            self.res.set(DEFAULT_RES[mode])
+
+    def _probe(self):
+        self.probe_msg.set("검색 중… (몇 초 걸립니다)")
+
+        def work():
+            try:
+                found = probe_devices()
+            except Exception as exc:  # noqa: BLE001
+                found = []
+                msg = f"검색 실패: {exc}"
+            else:
+                if found:
+                    msg = "발견: " + ", ".join(f"{i}번({w}x{h})" for i, w, h in found)
+                else:
+                    msg = "발견된 장치 없음 (사용 중인 장치는 목록에 안 나올 수 있음)"
+            self.after(0, lambda: self.probe_msg.set(msg))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _browse(self):
+        path = filedialog.askopenfilename(
+            parent=self, title="영상 파일 선택",
+            filetypes=[("영상", "*.mp4 *.avi *.mkv *.mov *.wmv"), ("모든 파일", "*.*")])
+        if path:
+            self.file.set(path)
+
+    def _demo(self):
+        if self.on_demo:
+            self.result = {"demo": True}
+            self.destroy()
+
+    def ok(self):
+        mode = self.mode.get()
+        try:
+            w, h = (int(v) for v in self.res.get().lower().split("x"))
+        except ValueError:
+            w, h = (1920, 1080) if mode == "hdmi" else (1280, 720)
+        try:
+            device = int(self.device.get())
+        except ValueError:
+            device = 0
+        if mode == "file" and not self.file.get().strip():
+            messagebox.showwarning("영상 소스", "영상 파일 또는 URL 을 입력하세요.", parent=self)
+            return
+        self.result = {"mode": mode, "device": device, "width": w, "height": h,
+                       "file": self.file.get().strip(), "loop": bool(self.loop.get())}
+        self.destroy()
+
+
+# ---------------------------------------------------------------------- 설정
+class SettingsDialog(_Modal):
+    def __init__(self, parent, cfg):
+        super().__init__(parent, "설정")
+        self.cfg = cfg
+        d, a, rec, n = cfg["detect"], cfg["alarm"], cfg["record"], cfg["notify"]
+        self.v = {
+            "sensitivity": tk.IntVar(value=int(d["sensitivity"])),
+            "zone_occupancy": tk.IntVar(value=int(round(d["zone_occupancy"] * 100))),
+            "zone_hold_sec": tk.DoubleVar(value=d["zone_hold_sec"]),
+            "line_occupancy": tk.IntVar(value=int(round(d["line_occupancy"] * 100))),
+            "tailgate_sec": tk.DoubleVar(value=d["tailgate_sec"]),
+            "gap_merge_sec": tk.DoubleVar(value=d["gap_merge_sec"]),
+            "cooldown_sec": tk.IntVar(value=int(d["cooldown_sec"])),
+            "warmup_sec": tk.IntVar(value=int(d["warmup_sec"])),
+            "use_ai": tk.BooleanVar(value=bool(d["use_ai"])),
+            "alarm_enabled": tk.BooleanVar(value=bool(a["enabled"])),
+            "duration_sec": tk.IntVar(value=int(a["duration_sec"])),
+            "tts": tk.BooleanVar(value=bool(a["tts"])),
+            "pre_sec": tk.IntVar(value=int(rec["pre_sec"])),
+            "post_sec": tk.IntVar(value=int(rec["post_sec"])),
+            "rec_fps": tk.IntVar(value=int(rec["fps"])),
+            "work_width": tk.StringVar(value=str(cfg.get("work_width", 960))),
+            "station_name": tk.StringVar(value=n["station_name"]),
+            "telegram_enabled": tk.BooleanVar(value=bool(n["telegram_enabled"])),
+            "telegram_token": tk.StringVar(value=n["telegram_token"]),
+            "telegram_chat_id": tk.StringVar(value=str(n["telegram_chat_id"])),
+            "ntfy_enabled": tk.BooleanVar(value=bool(n["ntfy_enabled"])),
+            "ntfy_server": tk.StringVar(value=n["ntfy_server"]),
+            "ntfy_topic": tk.StringVar(value=n["ntfy_topic"]),
+            "send_photo": tk.BooleanVar(value=bool(n["send_photo"])),
+            "send_video": tk.BooleanVar(value=bool(n["send_video"])),
+            "notify_signal_lost": tk.BooleanVar(value=bool(n["notify_signal_lost"])),
+        }
+        self.status = tk.StringVar(value="")
+
+        outer = ttk.Frame(self, padding=10)
+        outer.pack(fill="both", expand=True)
+        nb = ttk.Notebook(outer)
+        nb.pack(fill="both", expand=True)
+        nb.add(self._tab_detect(nb), text="감지")
+        nb.add(self._tab_alarm(nb), text="경보·녹화")
+        nb.add(self._tab_notify(nb), text="휴대폰 전송")
+        bottom = ttk.Frame(outer)
+        bottom.pack(fill="x", pady=(10, 0))
+        ttk.Label(bottom, textvariable=self.status, foreground="#0a6").pack(side="left")
+        ttk.Button(bottom, text="저장", command=self.ok).pack(side="right", padx=4)
+        ttk.Button(bottom, text="취소", command=self.cancel).pack(side="right")
+
+    # -- 공통 위젯
+    @staticmethod
+    def _row(parent, r, label, widget_factory, hint=""):
+        ttk.Label(parent, text=label).grid(row=r, column=0, sticky="w", pady=3)
+        w = widget_factory(parent)
+        w.grid(row=r, column=1, sticky="w", padx=8, pady=3)
+        if hint:
+            ttk.Label(parent, text=hint, foreground="#666").grid(row=r, column=2, sticky="w")
+        return w
+
+    def _spin(self, key, lo, hi, step, width=7):
+        return lambda p: ttk.Spinbox(p, from_=lo, to=hi, increment=step, textvariable=self.v[key], width=width)
+
+    def _tab_detect(self, nb):
+        f = ttk.Frame(nb, padding=12)
+        sens_lbl = tk.StringVar(value=str(self.v["sensitivity"].get()))
+
+        def scale(p):
+            box = ttk.Frame(p)
+            s = ttk.Scale(box, from_=1, to=100, orient="horizontal", length=200,
+                          command=lambda val: (self.v["sensitivity"].set(int(float(val))),
+                                               sens_lbl.set(str(int(float(val))))))
+            s.set(self.v["sensitivity"].get())
+            s.pack(side="left")
+            ttk.Label(box, textvariable=sens_lbl, width=4).pack(side="left", padx=4)
+            return box
+
+        self._row(f, 0, "움직임 민감도", scale, "높을수록 작은 변화도 감지")
+        self._row(f, 1, "금지구역 경보 기준(%)", self._spin("zone_occupancy", 2, 80, 1), "구역 면적 중 움직임 비율")
+        self._row(f, 2, "금지구역 지속 시간(초)", self._spin("zone_hold_sec", 0.1, 5, 0.1), "이 시간 이상 머물면 경보")
+        self._row(f, 3, "통과선 반응 기준(%)", self._spin("line_occupancy", 5, 80, 1), "선 위 띠 면적 중 움직임 비율")
+        self._row(f, 4, "꼬리물기 판정 간격(초)", self._spin("tailgate_sec", 0.3, 5, 0.1), "같은 방향 연속 통과 간격")
+        self._row(f, 5, "한 사람으로 묶는 끊김(초)", self._spin("gap_merge_sec", 0.05, 1, 0.05))
+        self._row(f, 6, "같은 경보 재알림 대기(초)", self._spin("cooldown_sec", 1, 300, 1))
+        self._row(f, 7, "시작 시 배경 학습(초)", self._spin("warmup_sec", 1, 30, 1))
+        model_ok = os.path.exists(resource("models", "yolov8n.onnx"))
+        ai_hint = "모델 있음" if model_ok else "models/yolov8n.onnx 없음 → README 참고"
+        self._row(f, 8, "AI 사람 확인(금지구역)", lambda p: ttk.Checkbutton(p, variable=self.v["use_ai"]), ai_hint)
+        return f
+
+    def _tab_alarm(self, nb):
+        f = ttk.Frame(nb, padding=12)
+        self._row(f, 0, "경보음 사용", lambda p: ttk.Checkbutton(p, variable=self.v["alarm_enabled"]))
+        self._row(f, 1, "경보 지속(초)", self._spin("duration_sec", 1, 120, 1), "알람 해제(Space)로 바로 끌 수 있음")
+        self._row(f, 2, "음성 안내", lambda p: ttk.Checkbutton(p, variable=self.v["tts"]),
+                  "Windows 음성 또는 assets/voice_*.wav")
+        ttk.Separator(f).grid(row=3, column=0, columnspan=3, sticky="ew", pady=8)
+        self._row(f, 4, "사건 전 녹화(초)", self._spin("pre_sec", 1, 30, 1))
+        self._row(f, 5, "사건 후 녹화(초)", self._spin("post_sec", 1, 60, 1))
+        self._row(f, 6, "녹화 FPS", self._spin("rec_fps", 5, 25, 1))
+        self._row(f, 7, "처리 해상도(가로)",
+                  lambda p: ttk.Combobox(p, textvariable=self.v["work_width"], values=["640", "800", "960", "1280"],
+                                         width=7), "L540 은 960 이하 권장")
+        return f
+
+    def _tab_notify(self, nb):
+        f = ttk.Frame(nb, padding=12)
+        self._row(f, 0, "역/위치 이름", lambda p: ttk.Entry(p, textvariable=self.v["station_name"], width=30))
+        ttk.Separator(f).grid(row=1, column=0, columnspan=3, sticky="ew", pady=6)
+        self._row(f, 2, "텔레그램 사용", lambda p: ttk.Checkbutton(p, variable=self.v["telegram_enabled"]))
+        self._row(f, 3, "봇 토큰", lambda p: ttk.Entry(p, textvariable=self.v["telegram_token"], width=46))
+
+        def chat_row(p):
+            box = ttk.Frame(p)
+            ttk.Entry(box, textvariable=self.v["telegram_chat_id"], width=20).pack(side="left")
+            ttk.Button(box, text="채팅 ID 자동 찾기", command=self._find_chat).pack(side="left", padx=6)
+            return box
+
+        self._row(f, 4, "채팅 ID", chat_row)
+        ttk.Label(
+            f, foreground="#555", justify="left",
+            text="① 텔레그램 @BotFather 에서 /newbot → 토큰 복사  ② 만든 봇에게 아무 메시지 보내기  ③ '채팅 ID 자동 찾기'",
+        ).grid(row=5, column=0, columnspan=3, sticky="w", pady=(0, 6))
+        ttk.Separator(f).grid(row=6, column=0, columnspan=3, sticky="ew", pady=6)
+        self._row(f, 7, "ntfy 사용", lambda p: ttk.Checkbutton(p, variable=self.v["ntfy_enabled"]))
+        self._row(f, 8, "ntfy 서버", lambda p: ttk.Entry(p, textvariable=self.v["ntfy_server"], width=30))
+
+        def topic_row(p):
+            box = ttk.Frame(p)
+            ttk.Entry(box, textvariable=self.v["ntfy_topic"], width=28).pack(side="left")
+            ttk.Button(box, text="무작위 토픽", command=lambda: self.v["ntfy_topic"].set(
+                "gateguard-" + secrets.token_hex(5))).pack(side="left", padx=6)
+            return box
+
+        self._row(f, 9, "ntfy 토픽", topic_row)
+        ttk.Label(f, foreground="#555", text="휴대폰에 ntfy 앱 설치 → 같은 토픽 구독 (가입 불필요, 남이 추측 못하게 길게)").grid(
+            row=10, column=0, columnspan=3, sticky="w", pady=(0, 6))
+        ttk.Separator(f).grid(row=11, column=0, columnspan=3, sticky="ew", pady=6)
+        opts = ttk.Frame(f)
+        opts.grid(row=12, column=0, columnspan=3, sticky="w")
+        ttk.Checkbutton(opts, text="사진 전송", variable=self.v["send_photo"]).pack(side="left")
+        ttk.Checkbutton(opts, text="녹화영상 전송", variable=self.v["send_video"]).pack(side="left", padx=10)
+        ttk.Checkbutton(opts, text="영상 끊김 알림", variable=self.v["notify_signal_lost"]).pack(side="left")
+        ttk.Button(f, text="테스트 전송", command=self._test_send).grid(row=13, column=0, sticky="w", pady=(10, 0))
+        return f
+
+    # -- 동작
+    def _find_chat(self):
+        token = self.v["telegram_token"].get().strip()
+        if not token:
+            messagebox.showinfo("텔레그램", "먼저 봇 토큰을 입력하세요.", parent=self)
+            return
+        self.status.set("채팅 ID 찾는 중…")
+
+        def work():
+            try:
+                chat_id, name = TelegramClient(token, "").find_chat_id()
+                msg = (chat_id, name, "")
+            except Exception as exc:  # noqa: BLE001
+                msg = (None, "", str(exc))
+            self.after(0, lambda: self._found_chat(*msg))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _found_chat(self, chat_id, name, err):
+        if chat_id:
+            self.v["telegram_chat_id"].set(chat_id)
+            self.status.set(f"채팅 ID 찾음: {chat_id} ({name})")
+        elif err:
+            self.status.set("")
+            messagebox.showerror("텔레그램", f"실패: {err}", parent=self)
+        else:
+            self.status.set("")
+            messagebox.showinfo("텔레그램", "봇에게 온 메시지가 없습니다. 휴대폰에서 봇에게 아무 말이나 보낸 뒤 다시 누르세요.",
+                                parent=self)
+
+    def _test_send(self):
+        v = {k: var.get() for k, var in self.v.items() if k.startswith(("telegram", "ntfy", "station"))}
+        self.status.set("테스트 전송 중…")
+
+        def work():
+            out = []
+            text = f"[{v['station_name']}] GateGuard 테스트 알림입니다."
+            if v["telegram_enabled"]:
+                try:
+                    TelegramClient(v["telegram_token"], v["telegram_chat_id"]).send_text(text)
+                    out.append("텔레그램: 성공")
+                except Exception as exc:  # noqa: BLE001
+                    out.append(f"텔레그램: 실패 - {exc}")
+            if v["ntfy_enabled"]:
+                try:
+                    NtfyClient(v["ntfy_server"], v["ntfy_topic"]).send_text("GateGuard 테스트", text)
+                    out.append("ntfy: 성공")
+                except Exception as exc:  # noqa: BLE001
+                    out.append(f"ntfy: 실패 - {exc}")
+            if not out:
+                out.append("텔레그램/ntfy 중 하나 이상을 '사용'으로 체크하세요.")
+            self.after(0, lambda: (self.status.set(""), messagebox.showinfo("테스트 전송", "\n".join(out), parent=self)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _get(self, key, cast, fallback):
+        try:
+            return cast(self.v[key].get())
+        except (tk.TclError, ValueError):
+            return fallback
+
+    def ok(self):
+        c = self.cfg
+        d, a, rec, n = c["detect"], c["alarm"], c["record"], c["notify"]
+        d["sensitivity"] = max(1, min(100, self._get("sensitivity", int, d["sensitivity"])))
+        d["zone_occupancy"] = self._get("zone_occupancy", int, int(d["zone_occupancy"] * 100)) / 100.0
+        d["zone_hold_sec"] = self._get("zone_hold_sec", float, d["zone_hold_sec"])
+        d["line_occupancy"] = self._get("line_occupancy", int, int(d["line_occupancy"] * 100)) / 100.0
+        d["tailgate_sec"] = self._get("tailgate_sec", float, d["tailgate_sec"])
+        d["gap_merge_sec"] = self._get("gap_merge_sec", float, d["gap_merge_sec"])
+        d["cooldown_sec"] = self._get("cooldown_sec", int, d["cooldown_sec"])
+        d["warmup_sec"] = self._get("warmup_sec", int, d["warmup_sec"])
+        d["use_ai"] = bool(self.v["use_ai"].get())
+        a["enabled"] = bool(self.v["alarm_enabled"].get())
+        a["duration_sec"] = self._get("duration_sec", int, a["duration_sec"])
+        a["tts"] = bool(self.v["tts"].get())
+        rec["pre_sec"] = self._get("pre_sec", int, rec["pre_sec"])
+        rec["post_sec"] = self._get("post_sec", int, rec["post_sec"])
+        rec["fps"] = self._get("rec_fps", int, rec["fps"])
+        c["work_width"] = max(320, self._get("work_width", int, c.get("work_width", 960)))
+        n["station_name"] = self.v["station_name"].get().strip()
+        for key in ("telegram_enabled", "ntfy_enabled", "send_photo", "send_video", "notify_signal_lost"):
+            n[key] = bool(self.v[key].get())
+        for key in ("telegram_token", "telegram_chat_id", "ntfy_server", "ntfy_topic"):
+            n[key] = self.v[key].get().strip()
+        self.result = c
+        self.destroy()

@@ -1,0 +1,195 @@
+"""영상 위에 ROI·상태·한글 글자를 그린다."""
+import os
+import time
+
+import cv2
+import numpy as np
+
+from . import geometry as geo
+
+try:
+    from PIL import Image, ImageDraw, ImageFont
+except ImportError:  # pragma: no cover
+    Image = None
+
+FONT_CANDIDATES = [
+    "C:/Windows/Fonts/malgunbd.ttf",
+    "C:/Windows/Fonts/malgun.ttf",
+    "C:/Windows/Fonts/gulim.ttc",
+    "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf",
+]
+
+RED = (40, 40, 235)
+YELLOW = (0, 215, 255)
+GREEN = (80, 200, 60)
+WHITE = (255, 255, 255)
+BLACK = (0, 0, 0)
+
+
+class TextRenderer:
+    """한글 글자를 작은 RGBA 조각으로 만들어 캐시 후 합성(매 프레임 PIL 변환 없음)."""
+
+    def __init__(self):
+        self.font_path = next((p for p in FONT_CANDIDATES if os.path.exists(p)), None)
+        self._fonts = {}
+        self._cache = {}
+
+    def _font(self, size):
+        if size not in self._fonts:
+            self._fonts[size] = ImageFont.truetype(self.font_path, size)
+        return self._fonts[size]
+
+    def _sprite(self, text, size, color, bg):
+        key = (text, size, color, bg)
+        sprite = self._cache.get(key)
+        if sprite is not None:
+            return sprite
+        if len(self._cache) > 400:
+            self._cache.clear()
+        if Image is None or self.font_path is None:
+            sprite = self._cv_sprite(text, size, color, bg)
+        else:
+            font = self._font(size)
+            box = font.getbbox(text)
+            pad = max(2, size // 5)
+            w = box[2] - box[0] + pad * 2
+            h = box[3] - box[1] + pad * 2
+            img = Image.new("RGBA", (max(1, w), max(1, h)), (0, 0, 0, 0))
+            draw = ImageDraw.Draw(img)
+            if bg is not None:
+                draw.rectangle([0, 0, w, h], fill=(bg[2], bg[1], bg[0], 190))
+            draw.text((pad - box[0], pad - box[1]), text, font=font, fill=(color[2], color[1], color[0], 255))
+            arr = np.array(img)
+            sprite = (arr[:, :, [2, 1, 0]].astype(np.float32), arr[:, :, 3:4].astype(np.float32) / 255.0)
+        self._cache[key] = sprite
+        return sprite
+
+    @staticmethod
+    def _cv_sprite(text, size, color, bg):
+        safe = text.encode("ascii", "replace").decode()
+        scale = size / 30.0
+        (tw, th), base = cv2.getTextSize(safe, cv2.FONT_HERSHEY_SIMPLEX, scale, 2)
+        img = np.zeros((th + base + 6, tw + 6, 3), np.uint8)
+        alpha = np.zeros(img.shape[:2] + (1,), np.float32)
+        if bg is not None:
+            img[:] = bg
+            alpha[:] = 0.75
+        cv2.putText(img, safe, (3, th + 3), cv2.FONT_HERSHEY_SIMPLEX, scale, color, 2, cv2.LINE_AA)
+        mask = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) > 0
+        alpha[mask] = 1.0
+        return img.astype(np.float32), alpha
+
+    def put(self, frame, text, org, size=18, color=WHITE, bg=BLACK, anchor="lt"):
+        rgb, alpha = self._sprite(text, size, color, bg)
+        h, w = rgb.shape[:2]
+        x, y = int(org[0]), int(org[1])
+        if "r" in anchor:
+            x -= w
+        if "b" in anchor:
+            y -= h
+        if "c" in anchor:
+            x -= w // 2
+            y -= h // 2
+        fh, fw = frame.shape[:2]
+        x1, y1 = max(0, x), max(0, y)
+        x2, y2 = min(fw, x + w), min(fh, y + h)
+        if x2 <= x1 or y2 <= y1:
+            return (w, h)
+        sx, sy = x1 - x, y1 - y
+        roi = frame[y1:y2, x1:x2].astype(np.float32)
+        a = alpha[sy:sy + (y2 - y1), sx:sx + (x2 - x1)]
+        src = rgb[sy:sy + (y2 - y1), sx:sx + (x2 - x1)]
+        frame[y1:y2, x1:x2] = (src * a + roi * (1 - a)).astype(np.uint8)
+        return (w, h)
+
+
+TEXT = TextRenderer()
+
+
+def draw_rois(frame, zones, lines, zone_rules=None, line_rules=None, now=None):
+    now = now or time.time()
+    h, w = frame.shape[:2]
+    zone_state = {r.id: r for r in (zone_rules or [])}
+    line_state = {r.id: r for r in (line_rules or [])}
+    alert_polys = []
+    for z in zones:
+        rule = zone_state.get(z["id"])
+        if rule is not None and rule.alert_until > now and len(z["points"]) >= 3:
+            alert_polys.append(np.round(geo.to_px(z["points"], w, h)).astype(np.int32))
+    if alert_polys:
+        overlay = frame.copy()
+        cv2.fillPoly(overlay, alert_polys, RED)
+        cv2.addWeighted(overlay, 0.35, frame, 0.65, 0, frame)
+    for z in zones:
+        pts = np.round(geo.to_px(z["points"], w, h)).astype(np.int32)
+        if len(pts) < 3:
+            continue
+        rule = zone_state.get(z["id"])
+        alert = rule is not None and rule.alert_until > now
+        cv2.polylines(frame, [pts], True, RED, 3 if alert else 2, cv2.LINE_AA)
+        label = z.get("name") or f"금지구역 {z['id']}"
+        if rule is not None and rule.occ > 0.01:
+            label += f" {rule.occ:.0%}"
+        top = pts[np.argmin(pts[:, 1])]
+        TEXT.put(frame, label, (top[0], top[1] - 4), 15, WHITE, RED, anchor="lb")
+    for ln in lines:
+        p1 = (ln["p1"][0] * w, ln["p1"][1] * h)
+        p2 = (ln["p2"][0] * w, ln["p2"][1] * h)
+        rule = line_state.get(ln["id"])
+        alert = rule is not None and rule.alert_until > now
+        color = RED if alert else YELLOW
+        center, side_a, side_b = geo.line_bands(p1, p2, h)
+        for quad, active in (
+            (side_a, rule is not None and rule.side_a.active),
+            (side_b, rule is not None and rule.side_b.active),
+        ):
+            if quad is not None:
+                cv2.polylines(frame, [quad], True, (0, 255, 255) if active else (60, 120, 140), 1, cv2.LINE_AA)
+        ip1 = tuple(int(v) for v in p1)
+        ip2 = tuple(int(v) for v in p2)
+        cv2.line(frame, ip1, ip2, color, 4 if alert or (rule and rule.center.active) else 2, cv2.LINE_AA)
+        d, n, length = geo.line_frame(p1, p2)
+        if d is None:
+            continue
+        mid = (np.asarray(p1) + np.asarray(p2)) / 2
+        off = max(18.0, h * 0.045)
+        TEXT.put(frame, "A", tuple(mid + n * off), 16, BLACK, YELLOW, anchor="c")
+        TEXT.put(frame, "B", tuple(mid - n * off), 16, BLACK, YELLOW, anchor="c")
+        allowed = ln.get("allowed", "both")
+        alen = max(30.0, h * 0.08)
+        if allowed in ("AtoB", "BtoA"):
+            arrow = geo.arrow_points(p1, p2, towards_a=(allowed == "BtoA"), length=alen)
+            if arrow:
+                cv2.arrowedLine(frame, arrow[0], arrow[1], GREEN, 3, cv2.LINE_AA, tipLength=0.35)
+        label = ln.get("name") or f"통과선 {ln['id']}"
+        if rule is not None:
+            label += f"  A→B {rule.counts['AtoB']} / B→A {rule.counts['BtoA']}"
+        TEXT.put(frame, label, (ip1[0], ip1[1] + 6), 14, BLACK, YELLOW, anchor="lt")
+    return frame
+
+
+def draw_status(frame, station, armed, fps, extra="", alarm=False, now=None):
+    now = now or time.time()
+    h, w = frame.shape[:2]
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now))
+    state = "● 감시중" if armed else "○ 대기"
+    text = f"{stamp}  {station}  {state}  {fps:4.1f}fps"
+    if extra:
+        text += f"  {extra}"
+    TEXT.put(frame, text, (6, 6), 16, WHITE, (30, 30, 30))
+    if alarm and int(now * 3) % 2 == 0:
+        cv2.rectangle(frame, (0, 0), (w - 1, h - 1), RED, 10)
+
+
+def draw_calibration(frame, points):
+    h, w = frame.shape[:2]
+    pts = [(int(x * w), int(y * h)) for x, y in points]
+    for i, p in enumerate(pts):
+        cv2.circle(frame, p, 7, (0, 255, 0), -1, cv2.LINE_AA)
+        TEXT.put(frame, str(i + 1), (p[0] + 8, p[1] - 8), 16, BLACK, (0, 255, 0), anchor="lb")
+    if len(pts) >= 2:
+        cv2.polylines(frame, [np.array(pts, np.int32)], len(pts) == 4, (0, 255, 0), 2, cv2.LINE_AA)
+    return frame

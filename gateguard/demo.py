@@ -1,0 +1,107 @@
+"""시연·시험용 합성 개찰구 영상과 그에 맞는 ROI 프리셋.
+
+위에서 내려다본 개찰구(게이트 본체 3개, 통로 2개)에 사람이 지나가는 장면을 만든다.
+  5초  : 1번 통로 정상 통과 (A→B)
+  10초 : 2번 통로 두 사람이 0.75초 간격으로 붙어서 통과 → 꼬리물기
+  16초 : 1번 통로 반대 방향(B→A) 통과 → 역방향 통과 (1번 통로는 A→B 만 허용)
+  21초 : 가운데 게이트 본체 위로 넘어감 → 금지구역 침입
+  27초 : 2번 통로 정상 통과
+"""
+import os
+
+import cv2
+import numpy as np
+
+W, H, FPS, SECONDS = 960, 540, 15, 32
+CABINETS = [(150, 180), (270, 300), (390, 420)]  # y 범위
+GATE_X = (400, 600)
+LANES = {1: 225, 2: 345}
+
+# (시작초, 시작x, 시작y, 끝x, 끝y, 속도 px/s, 색)
+PEOPLE = [
+    (5.0, -40, LANES[1], 1000, LANES[1], 220, (60, 90, 200)),
+    (10.0, -40, LANES[2], 1000, LANES[2], 220, (50, 160, 60)),
+    (10.75, -40, LANES[2], 1000, LANES[2], 220, (160, 80, 40)),
+    (16.0, 1000, LANES[1], -40, LANES[1], 220, (40, 140, 200)),
+    (21.0, -40, 285, 1000, 285, 220, (150, 50, 150)),
+    (27.0, -40, LANES[2], 1000, LANES[2], 220, (70, 70, 180)),
+]
+
+EXPECTED = ["tailgate", "reverse", "zone"]
+
+
+def _n(x, y):
+    return [round(x / W, 4), round(y / H, 4)]
+
+
+DEMO_ZONES = [
+    {
+        "id": i + 1,
+        "name": f"게이트{i + 1} 본체",
+        "points": [_n(GATE_X[0], y0 - 2), _n(GATE_X[1], y0 - 2), _n(GATE_X[1], y1 + 2), _n(GATE_X[0], y1 + 2)],
+    }
+    for i, (y0, y1) in enumerate(CABINETS)
+]
+DEMO_LINES = [
+    {"id": 1, "name": "1번 통로", "p1": _n(500, 268), "p2": _n(500, 182), "allowed": "AtoB"},
+    {"id": 2, "name": "2번 통로", "p1": _n(500, 388), "p2": _n(500, 302), "allowed": "both"},
+]
+
+
+def _background():
+    bg = np.full((H, W, 3), 150, np.uint8)
+    for x in range(0, W, 60):
+        cv2.line(bg, (x, 0), (x, H), (140, 140, 140), 1)
+    for y in range(0, H, 60):
+        cv2.line(bg, (0, y), (W, y), (140, 140, 140), 1)
+    for y0, y1 in CABINETS:
+        cv2.rectangle(bg, (GATE_X[0], y0), (GATE_X[1], y1), (70, 70, 75), -1)
+        cv2.rectangle(bg, (GATE_X[0] + 6, y0 + 6), (GATE_X[1] - 6, y1 - 6), (110, 110, 118), -1)
+        cv2.circle(bg, (GATE_X[0] + 30, (y0 + y1) // 2), 7, (60, 180, 230), -1)
+    cv2.putText(bg, "IN  >>>", (40, 520), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (90, 90, 90), 2)
+    return bg
+
+
+def _person_pos(p, t):
+    start, x0, y0, x1, y1, speed, _c = p
+    if t < start:
+        return None
+    dist = np.hypot(x1 - x0, y1 - y0)
+    travelled = (t - start) * speed
+    if travelled > dist:
+        return None
+    k = travelled / dist
+    return x0 + (x1 - x0) * k, y0 + (y1 - y0) * k
+
+
+def make_demo_video(path, seconds=SECONDS, fps=FPS, seed=7):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    rng = np.random.default_rng(seed)
+    bg = _background()
+    writer = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"mp4v"), fps, (W, H))
+    if not writer.isOpened():
+        raise RuntimeError("데모 영상을 만들 수 없습니다: " + path)
+    for i in range(int(seconds * fps)):
+        t = i / fps
+        frame = bg.copy()
+        for p in PEOPLE:
+            pos = _person_pos(p, t)
+            if pos is None:
+                continue
+            x, y = int(pos[0]), int(pos[1])
+            cv2.ellipse(frame, (x, y), (20, 26), 0, 0, 360, p[6], -1, cv2.LINE_AA)
+            cv2.circle(frame, (x, y), 11, (40, 40, 40), -1, cv2.LINE_AA)
+        # CCTV 모니터를 카메라로 찍은 듯한 노이즈·밝기 흔들림
+        gain = 1.0 + rng.normal(0, 0.015)
+        noise = rng.normal(0, 4, frame.shape)
+        frame = np.clip(frame.astype(np.float32) * gain + noise, 0, 255).astype(np.uint8)
+        frame = cv2.GaussianBlur(frame, (3, 3), 0)
+        writer.write(frame)
+    writer.release()
+    return path
+
+
+def apply_preset(config):
+    config["zones"] = [dict(z) for z in DEMO_ZONES]
+    config["lines"] = [dict(ln) for ln in DEMO_LINES]
+    config["calib"] = None

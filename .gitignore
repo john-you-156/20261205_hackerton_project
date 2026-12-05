@@ -1,0 +1,19 @@
+# 파이썬/빌드
+__pycache__/
+*.pyc
+.venv/
+build/
+dist/
+*.spec
+
+# 실행 중 생성되는 파일 (개인정보·토큰 포함 가능 → 올리지 않음)
+config.json
+config.json.tmp
+records/
+logs/
+demo/
+
+# 모델 파일은 용량이 커서 제외 (tools/export_yolo_onnx.py 로 생성)
+models/*.onnx
+models/*.pt
+*.pt
