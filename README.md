@@ -7,7 +7,8 @@
 - 영상 입력은 두 가지 중 자유롭게 선택합니다.
   1. **USB 카메라 모드** — CCTV 모니터 화면을 USB 카메라로 비춰서 받음
   2. **HDMI 캡처 모드** — CCTV 모니터 출력을 HDMI 분배기로 나눠 캡처보드로 받음
-- 구형 노트북(ThinkPad **L540**, GPU 없음)에서 돌도록 가볍게 만들었습니다. (판정은 축소 영상으로, AI 확인은 움직임이 있을 때만)
+- **빌드는 L540, 실행은 Victus**: L540에서 EXE를 만들고, 만들어진 폴더를 Victus로 옮겨 실행합니다.
+  (Python 설치 없이 Windows 10/11 64비트 PC면 어디서나 실행. 판정은 축소 영상으로 해서 가볍습니다)
 
 | 빨간불 감지(게이트 경고등 켜짐) | 꼬리물기(연속 통과) |
 |---|---|
@@ -64,23 +65,30 @@
 
 ### ② HDMI 캡처 모드
 - 준비물: HDMI 분배기(1입력 2출력), USB HDMI 캡처보드(UVC 방식, 1080p)
-- `CCTV 녹화기(NVR) HDMI 출력 → 분배기 → ① 기존 모니터 / ② 캡처보드 → L540 USB`
+- `CCTV 녹화기(NVR) HDMI 출력 → 분배기 → ① 기존 모니터 / ② 캡처보드 → Victus USB`
 - 캡처보드는 윈도우에서 카메라처럼 잡히므로 **장치 번호**만 고르면 됩니다. (기본 1920×1080 요청)
 - 분할화면(4·9·16분할)이면 **4점 보정**으로 개찰구가 보이는 칸만 잘라 쓰세요.
 - ※ 기존 CCTV 장비에 선을 연결하는 방식이므로 실제 역 설치 전에는 관리부서 승인이 필요합니다.
 
-> 어느 모드든 L540 의 **USB 3.0 포트**(파란색)에 꽂는 것을 권장합니다.
+> 카메라·캡처보드는 앱을 실행하는 PC(Victus)의 **USB 3.0 이상 포트**에 꽂으세요.
 
 ---
 
-## 4. L540에서 빌드하기
+## 4. 빌드(L540) → 실행(Victus)
 
-### 준비 (한 번만)
+```
+[L540]  git clone → build.bat → dist\GateGuard.zip
+           │  USB 메모리 / 클라우드로 복사
+           ▼
+[Victus] 압축 풀기 → GateGuard.exe 실행 (Python 설치 불필요)
+```
+
+### L540 준비 (한 번만)
 1. **Windows 10/11 64비트** (Windows 7은 최신 Python이 지원하지 않음)
 2. [python.org](https://www.python.org/downloads/windows/)에서 **Python 3.11 (64-bit)** 설치 — 설치 첫 화면에서 **“Add python.exe to PATH” 체크**
 3. [Git for Windows](https://git-scm.com/download/win) 설치 (또는 GitHub에서 ZIP 다운로드)
 
-### 빌드
+### L540에서 빌드
 명령 프롬프트(cmd)에서:
 
 ```bat
@@ -95,12 +103,23 @@ build.bat
 2. 패키지 설치 (opencv-python, numpy, Pillow, requests, pyinstaller)
 3. **셀프테스트** — 카메라 없이 합성 영상으로 꼬리물기 1번, 빨간불 2번이 정확히 잡히는지 확인
 4. `dist\GateGuard\GateGuard.exe` 생성
+5. 옮기기 쉽게 **`dist\GateGuard.zip`** 으로 압축
+
+코드를 고친 뒤 다시 빌드할 때는 `git pull` 후 `build.bat` 만 다시 실행하면 됩니다.
 
 > **폴더 경로는 영어로** 두세요(예: `C:\GateGuard`). 한글 경로에서는 OpenCV 영상 저장이 실패할 수 있습니다(앱이 ASCII 임시 폴더로 우회하긴 합니다).
 
-### 실행
-- 빌드 결과: `dist\GateGuard\GateGuard.exe` (폴더째 복사해서 다른 PC에서도 실행 가능)
-- 소스로 바로 실행: `run.bat` / 시연 모드: `run_demo.bat` / 점검: `selftest.bat`
+### Victus에서 실행
+1. `GateGuard.zip` 을 Victus로 복사해 **영어 경로**에 압축 풀기 (예: `C:\GateGuard`)
+2. `GateGuard.exe` 실행 (시연은 같은 폴더의 `run_demo.bat`, 또는 영상 소스 창의 “시연용 합성 영상” 버튼)
+3. 처음 실행 때 **“Windows의 PC 보호”** 창이 뜨면 **추가 정보 → 실행** (직접 만든 EXE라 서명이 없어서 뜨는 경고)
+4. `config.json`(ROI·설정), `records\`, `logs\` 는 EXE 옆에 생깁니다. 새 버전으로 바꿀 때 이 셋을 옮기면 설정이 유지됩니다.
+5. Victus는 CPU 여유가 있으므로 **설정 → 경보·녹화 → 처리 해상도 1280** 으로 올려도 됩니다(작은 경고등이 더 또렷하게 잡힘).
+
+> 앱이 바로 꺼지면 오류 창이 뜨고 `logs\crash_날짜.log` 가 남습니다. 그 내용을 보내 주면 원인을 찾을 수 있습니다.
+
+### 소스로 바로 실행 (개발용)
+`run.bat` / 시연 모드: `run_demo.bat` / 점검: `selftest.bat` (먼저 `build.bat` 으로 패키지 설치 필요)
 
 ---
 
@@ -175,7 +194,7 @@ GateGuard\
 | | 같은 경보 재알림 대기 | 8초 | 같은 ROI 같은 유형 반복 경보 방지 |
 | 경보·녹화 | 경보 지속 / 음성 안내 | 6초 / 켬 | |
 | | 사건 전·후 녹화 | 5초 / 5초 | |
-| | 처리 해상도(가로) | 960 | L540 은 960 이하 권장 |
+| | 처리 해상도(가로) | 960 | Victus 는 1280 가능 (저사양 PC 는 960 이하) |
 | 휴대폰 전송 | 역/위치 이름, 텔레그램, ntfy, 사진/영상/끊김 알림 | | |
 
 **튜닝 팁**
@@ -238,7 +257,7 @@ gateguard/
   eventlog.py              CSV / 로그 기록
   demo.py, selftest.py     합성 개찰구 영상, 화면 없는 점검
   ui/app.py, ui/dialogs.py Tkinter 화면 (소스 선택, ROI 그리기, 설정)
-build.bat                  L540 빌드 (가상환경 → 설치 → 셀프테스트 → EXE)
+build.bat                  L540 빌드 (가상환경 → 설치 → 셀프테스트 → EXE → ZIP)
 ```
 
 ```

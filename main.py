@@ -31,9 +31,38 @@ def main():
 
         print("생성:", make_demo_video(args.make_demo))
         return
-    from gateguard.ui.app import run_app
+    try:
+        from gateguard.ui.app import run_app
 
-    run_app(start_demo=args.demo)
+        run_app(start_demo=args.demo)
+    except Exception:  # noqa: BLE001 - 창 모드 EXE 는 콘솔이 없으므로 원인을 파일로 남긴다
+        _report_crash()
+        raise
+
+
+def _report_crash():
+    import os
+    import time
+    import traceback
+
+    from gateguard.paths import data_dir
+
+    text = traceback.format_exc()
+    path = ""
+    try:
+        path = os.path.join(data_dir("logs"), f"crash_{time.strftime('%Y%m%d_%H%M%S')}.log")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+    except OSError:
+        pass
+    if sys.platform.startswith("win"):
+        try:
+            import ctypes
+
+            msg = f"GateGuard 실행 중 오류가 났습니다.\n\n{text[-900:]}\n\n기록 파일: {path}"
+            ctypes.windll.user32.MessageBoxW(None, msg, "GateGuard 오류", 0x10)
+        except (AttributeError, OSError):
+            pass
 
 
 if __name__ == "__main__":

@@ -67,10 +67,16 @@ if exist "models\yolov8n.onnx" (
   copy /y "models\yolov8n.onnx" "dist\GateGuard\models\" >nul
 )
 copy /y README.md "dist\GateGuard\" >nul
+> "dist\GateGuard\run_demo.bat" echo @start "" "%%~dp0GateGuard.exe" --demo
+
+echo.
+echo [ZIP] Packing dist\GateGuard.zip for copying to the PC that will run it ...
+powershell -NoProfile -Command "Compress-Archive -Path 'dist\GateGuard' -DestinationPath 'dist\GateGuard.zip' -Force"
 
 echo.
 echo ==========================================================
 echo   Done:  dist\GateGuard\GateGuard.exe
-echo   Copy the whole dist\GateGuard folder to use it elsewhere.
+echo          dist\GateGuard.zip  (copy this to the Victus, unzip, run GateGuard.exe)
+echo   Demo:  GateGuard.exe --demo   or   run_demo.bat
 echo ==========================================================
 pause
