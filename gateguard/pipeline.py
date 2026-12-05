@@ -13,9 +13,8 @@ from .detector import EVENT_KINDS, MotionDetector, RuleEngine
 from .eventlog import EventLog
 from .notifier import Notifier
 from .overlay import draw_calibration, draw_rois, draw_status
-from .paths import data_dir
 from .person import PersonDetector
-from .recorder import ClipRecorder, save_jpg
+from .recorder import ClipRecorder, ContinuousRecorder, StorageJanitor, records_root, save_jpg, sub_dir
 
 SPOKEN = {
     "color": "빨간불 경고등",
@@ -38,6 +37,9 @@ class Monitor:
         self.alarm = AlarmPlayer(self.cfg["alarm"]) if enable_sound else None
         rec = self.cfg["record"]
         self.recorder = ClipRecorder(rec["pre_sec"], rec["post_sec"], rec["fps"])
+        self.continuous = ContinuousRecorder(rec, log=self._log)
+        self.janitor = StorageJanitor(lambda: self.cfg["record"], log=self._log,
+                                      protect=lambda: (self.continuous.current,))
         self.motion = MotionDetector(self.cfg["detect"]["sensitivity"])
         self.source = None
         self.person = None
@@ -97,6 +99,8 @@ class Monitor:
         if self.source:
             self.source.stop()
         self.recorder.flush()
+        self.continuous.close()
+        self.janitor.stop()
         if self.alarm:
             self.alarm.stop()
 
@@ -115,6 +119,7 @@ class Monitor:
         self.recorder.pre_sec = float(rec["pre_sec"])
         self.recorder.post_sec = float(rec["post_sec"])
         self.recorder.fps = max(2.0, float(rec["fps"]))
+        self.continuous.configure(rec)
         if self.motion.sensitivity != self.cfg["detect"]["sensitivity"]:
             self.motion.sensitivity = self.cfg["detect"]["sensitivity"]
             self.motion.reset()
@@ -162,6 +167,9 @@ class Monitor:
         """화면에 보여줄 영상과 같은 순간의 깨끗한 영상을 함께 (학습은 사용자가 본 그 장면으로)."""
         with self._lock:
             return self._display, self._clean, self._display_id
+
+    def records_root(self):
+        return records_root(self.cfg["record"])
 
     def work_size(self):
         return self._work_size
@@ -289,7 +297,9 @@ class Monitor:
         extra = "" if warm else "배경 학습 중…"
         draw_status(disp, self.cfg["notify"].get("station_name", ""), self.armed, self.fps, extra,
                     alarm=self.alarm_active, now=t)
-        self.recorder.push(disp, t)
+        self.recorder.push(disp, t)  # 이벤트 전 10초 확보용(메모리)
+        if self.armed:
+            self.continuous.push(disp, t)  # 상시 녹화(파일)
         for ev in confirmed:
             self._emit(ev, disp, t)
         self._publish(disp, work)
@@ -314,18 +324,24 @@ class Monitor:
         ev["t"] = t
         ev["kind"] = EVENT_KINDS.get(ev["type"], "시험 경보 (테스트)")
         ev.setdefault("rule_id", 0)
-        day_dir = data_dir(os.path.join("records", time.strftime("%Y-%m-%d", lt)))
+        try:
+            day_dir = sub_dir(self.cfg["record"], "events", t)
+        except OSError:
+            day_dir = sub_dir({}, "events", t)
         base = f"{time.strftime('%Y%m%d_%H%M%S', lt)}_{ev['type']}_{ev.get('rule', 'x')}{ev['rule_id']}_{self._event_seq:03d}"
         ev["snapshot"] = ""
         ev["clip"] = ""
+        job = None
         if frame is not None:
             snap = os.path.join(day_dir, base + ".jpg")
             if save_jpg(snap, frame):
                 ev["snapshot"] = snap
             if self.armed or force_clip:
                 clip = os.path.join(day_dir, base + ".mp4")
-                if self.recorder.start_clip(ev["id"], clip, t, on_done=self._clip_done):
+                job = self.recorder.start_clip(ev["id"], clip, t, on_done=self._clip_done)
+                if job is not None:
                     ev["clip"] = clip
+                    ev["clip_pre_sec"] = round(job.pre_sec, 2)
         self.events.append(ev)
         del self.events[:-200]
         self.log.write_event(ev)
@@ -342,7 +358,7 @@ class Monitor:
             self.notifier.enqueue("photo", title, text, ev["snapshot"], tag=ev["id"])
         elif ev["type"] != "signal" or self.cfg["notify"].get("notify_signal_lost", True):
             self.notifier.enqueue("text", title, text, tag=ev["id"])
-        self.ui_q.put(("event", dict(ev)))
+        self.ui_q.put(("event", dict(ev), job))
 
     def _clip_done(self, event_id, path, ok):
         if not ok:

@@ -6,7 +6,10 @@ import threading
 
 from .paths import base_dir
 
+CONFIG_VERSION = 2
+
 DEFAULTS = {
+    "config_version": CONFIG_VERSION,
     "source": {
         # usb  : CCTV 모니터 화면을 USB 카메라로 촬영
         # hdmi : CCTV 모니터 출력을 분배기 → HDMI 캡처보드로 입력
@@ -51,9 +54,17 @@ DEFAULTS = {
         "ignore_initial": True,       # 감시 시작 때 이미 켜져 있던 불은 무시(새로 켜질 때만 경보)
     },
     "record": {
-        "pre_sec": 5,
-        "post_sec": 5,
-        "fps": 12,
+        "pre_sec": 10,          # 이벤트 전 저장(초) — 메모리에 항상 보관
+        "post_sec": 10,         # 이벤트 후 저장(초)
+        "fps": 12,              # 이벤트 영상 fps
+        "auto_play": True,      # 적발 즉시 이벤트 영상 재생 창 띄우기
+        "dir": "",              # 녹화 폴더(비우면 프로그램 폴더\records). 외장 SSD 등으로 변경 가능
+        "continuous": True,     # 감시 중 상시 녹화(5분 단위 파일)
+        "cont_fps": 8,
+        "segment_min": 5,
+        "cont_cap_gb": 10,      # 상시 녹화 최대 용량 → 넘으면 오래된 것부터 삭제
+        "event_cap_gb": 3,      # 이벤트 영상·사진 최대 용량 → 넘으면 오래된 것부터 삭제
+        "min_free_gb": 5,       # 디스크 여유가 이보다 적으면 상시 녹화부터 삭제
     },
     "alarm": {
         "enabled": True,
@@ -100,10 +111,20 @@ class Config:
             if os.path.exists(self.path):
                 try:
                     with open(self.path, "r", encoding="utf-8") as f:
-                        self.data = _merge(DEFAULTS, json.load(f))
+                        loaded = json.load(f)
+                    self.data = _merge(DEFAULTS, loaded)
+                    self._migrate(loaded.get("config_version", 1) if isinstance(loaded, dict) else 1)
                 except (OSError, ValueError):
                     self.data = copy.deepcopy(DEFAULTS)
         return self
+
+    def _migrate(self, version):
+        if version < 2:
+            # v2: 이벤트 영상 앞뒤 5초 → 10초, 비율 판정 → 픽셀/학습 판정
+            self.data["record"]["pre_sec"] = max(10, self.data["record"].get("pre_sec", 10))
+            self.data["record"]["post_sec"] = max(10, self.data["record"].get("post_sec", 10))
+            self.data.get("color", {}).pop("ratio", None)
+        self.data["config_version"] = CONFIG_VERSION
 
     def save(self):
         with self._lock:

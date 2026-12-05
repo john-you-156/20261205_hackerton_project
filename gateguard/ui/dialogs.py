@@ -197,6 +197,14 @@ class SettingsDialog(_Modal):
             "pre_sec": tk.IntVar(value=int(rec["pre_sec"])),
             "post_sec": tk.IntVar(value=int(rec["post_sec"])),
             "rec_fps": tk.IntVar(value=int(rec["fps"])),
+            "auto_play": tk.BooleanVar(value=bool(rec.get("auto_play", True))),
+            "continuous": tk.BooleanVar(value=bool(rec.get("continuous", True))),
+            "cont_fps": tk.IntVar(value=int(rec.get("cont_fps", 8))),
+            "segment_min": tk.IntVar(value=int(rec.get("segment_min", 5))),
+            "cont_cap_gb": tk.DoubleVar(value=float(rec.get("cont_cap_gb", 10))),
+            "event_cap_gb": tk.DoubleVar(value=float(rec.get("event_cap_gb", 3))),
+            "min_free_gb": tk.DoubleVar(value=float(rec.get("min_free_gb", 5))),
+            "rec_dir": tk.StringVar(value=str(rec.get("dir", ""))),
             "work_width": tk.StringVar(value=str(cfg.get("work_width", 960))),
             "station_name": tk.StringVar(value=n["station_name"]),
             "telegram_enabled": tk.BooleanVar(value=bool(n["telegram_enabled"])),
@@ -312,14 +320,46 @@ class SettingsDialog(_Modal):
         self._row(f, 1, "경보 지속(초)", self._spin("duration_sec", 1, 120, 1), "알람 해제(Space)로 바로 끌 수 있음")
         self._row(f, 2, "음성 안내", lambda p: ttk.Checkbutton(p, variable=self.v["tts"]),
                   "Windows 음성 또는 assets/voice_*.wav")
-        ttk.Separator(f).grid(row=3, column=0, columnspan=3, sticky="ew", pady=8)
-        self._row(f, 4, "사건 전 녹화(초)", self._spin("pre_sec", 1, 30, 1))
-        self._row(f, 5, "사건 후 녹화(초)", self._spin("post_sec", 1, 60, 1))
-        self._row(f, 6, "녹화 FPS", self._spin("rec_fps", 5, 25, 1))
-        self._row(f, 7, "처리 해상도(가로)",
+        ttk.Separator(f).grid(row=3, column=0, columnspan=3, sticky="ew", pady=6)
+        self._row(f, 4, "이벤트 전 저장(초)", self._spin("pre_sec", 1, 60, 1), "메모리에 항상 보관")
+        self._row(f, 5, "이벤트 후 저장(초)", self._spin("post_sec", 1, 60, 1))
+        self._row(f, 6, "이벤트 영상 FPS", self._spin("rec_fps", 5, 25, 1))
+        self._row(f, 7, "적발 즉시 영상 재생", lambda p: ttk.Checkbutton(p, variable=self.v["auto_play"]),
+                  "이벤트 영상 창이 자동으로 뜸")
+        ttk.Separator(f).grid(row=8, column=0, columnspan=3, sticky="ew", pady=6)
+        self._row(f, 9, "상시 녹화 (감시 중)", lambda p: ttk.Checkbutton(p, variable=self.v["continuous"]),
+                  "블랙박스처럼 계속 저장")
+        self._row(f, 10, "상시 녹화 FPS / 파일 길이(분)",
+                  lambda p: self._pair(p, "cont_fps", (1, 15, 1), "segment_min", (1, 30, 1)))
+        self._row(f, 11, "최대 용량 GB (상시 / 이벤트)",
+                  lambda p: self._pair(p, "cont_cap_gb", (1, 2000, 1), "event_cap_gb", (0.5, 2000, 0.5)),
+                  "넘으면 오래된 파일부터 자동 삭제")
+        self._row(f, 12, "디스크 최소 여유(GB)", self._spin("min_free_gb", 1, 500, 1), "부족하면 상시 녹화부터 삭제")
+
+        def dir_row(p):
+            box = ttk.Frame(p)
+            ttk.Entry(box, textvariable=self.v["rec_dir"], width=30).pack(side="left")
+            ttk.Button(box, text="찾아보기", command=self._browse_dir).pack(side="left", padx=4)
+            return box
+
+        self._row(f, 13, "녹화 폴더", dir_row, "비우면 프로그램 폴더\\records (외장 SSD 지정 가능)")
+        ttk.Separator(f).grid(row=14, column=0, columnspan=3, sticky="ew", pady=6)
+        self._row(f, 15, "처리 해상도(가로)",
                   lambda p: ttk.Combobox(p, textvariable=self.v["work_width"], values=["640", "800", "960", "1280"],
-                                         width=7), "L540 은 960 이하 권장")
+                                         width=7), "Victus 1280 가능, 저사양 PC 960 이하")
         return f
+
+    def _pair(self, parent, key1, r1, key2, r2):
+        box = ttk.Frame(parent)
+        ttk.Spinbox(box, from_=r1[0], to=r1[1], increment=r1[2], textvariable=self.v[key1], width=6).pack(side="left")
+        ttk.Label(box, text=" / ").pack(side="left")
+        ttk.Spinbox(box, from_=r2[0], to=r2[1], increment=r2[2], textvariable=self.v[key2], width=6).pack(side="left")
+        return box
+
+    def _browse_dir(self):
+        path = filedialog.askdirectory(parent=self, title="녹화 폴더 선택 (영어 경로 권장)")
+        if path:
+            self.v["rec_dir"].set(path)
 
     def _tab_notify(self, nb):
         f = ttk.Frame(nb, padding=12)
@@ -451,6 +491,14 @@ class SettingsDialog(_Modal):
         rec["pre_sec"] = self._get("pre_sec", int, rec["pre_sec"])
         rec["post_sec"] = self._get("post_sec", int, rec["post_sec"])
         rec["fps"] = self._get("rec_fps", int, rec["fps"])
+        rec["auto_play"] = bool(self.v["auto_play"].get())
+        rec["continuous"] = bool(self.v["continuous"].get())
+        rec["cont_fps"] = max(1, self._get("cont_fps", int, rec.get("cont_fps", 8)))
+        rec["segment_min"] = max(1, self._get("segment_min", int, rec.get("segment_min", 5)))
+        rec["cont_cap_gb"] = max(0.5, self._get("cont_cap_gb", float, rec.get("cont_cap_gb", 10)))
+        rec["event_cap_gb"] = max(0.5, self._get("event_cap_gb", float, rec.get("event_cap_gb", 3)))
+        rec["min_free_gb"] = max(0.0, self._get("min_free_gb", float, rec.get("min_free_gb", 5)))
+        rec["dir"] = self.v["rec_dir"].get().strip()
         c["work_width"] = max(320, self._get("work_width", int, c.get("work_width", 960)))
         n["station_name"] = self.v["station_name"].get().strip()
         for key in ("telegram_enabled", "ntfy_enabled", "send_photo", "send_video", "notify_signal_lost"):

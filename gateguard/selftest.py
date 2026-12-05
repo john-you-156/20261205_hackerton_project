@@ -51,12 +51,15 @@ def _run(cfg, video):
         fake["t"] += 1.0 / fps
         if frame is not None:
             mon.recorder.push(frame, fake["t"])
-    time.sleep(1.5)
+    mon.continuous.close()
     events = []
     while not ui_q.empty():
         item = ui_q.get()
         if item[0] == "event":
             events.append(item[1])
+    deadline = time.time() + 30  # 이벤트 영상 저장(별도 스레드) 끝날 때까지 대기
+    while time.time() < deadline and not all(os.path.exists(e["clip"]) for e in events if e.get("clip")):
+        time.sleep(0.2)
     print(f"  처리 프레임 {n}개, {elapsed:.1f}초 → 처리 속도 {n / max(elapsed, 1e-6):.1f} fps")
     for ev in events:
         print(f"  [{ev['t'] - t_start:5.1f}s] {ev['kind']:<22} {ev['name']:<12} {ev.get('detail', '')}")
@@ -64,7 +67,11 @@ def _run(cfg, video):
         print(f"  {rule.name}: A→B {rule.counts['AtoB']}회, B→A {rule.counts['BtoA']}회")
     clips = [e["clip"] for e in events if e.get("clip")]
     saved = [c for c in clips if os.path.exists(c)]
-    print(f"  스냅샷 {sum(1 for e in events if e.get('snapshot'))}개, 녹화 {len(saved)}/{len(clips)}개 저장")
+    print(f"  스냅샷 {sum(1 for e in events if e.get('snapshot'))}개, 이벤트 영상 {len(saved)}/{len(clips)}개 저장"
+          f" (이벤트 전 {cfg['record']['pre_sec']}초 + 후 {cfg['record']['post_sec']}초)")
+    cont_dir = os.path.join(mon.records_root(), "continuous")
+    segs = [os.path.join(r, f) for r, _d, fs in os.walk(cont_dir) for f in fs if f.endswith(".mp4")]
+    print(f"  상시 녹화 파일 {len(segs)}개")
     return events
 
 

@@ -21,6 +21,7 @@ from ..config import Config
 from ..paths import data_dir
 from ..pipeline import Monitor
 from .dialogs import SettingsDialog, SourceDialog
+from .player import EventPlayer, FileClipSource, LiveClipSource
 
 DARK = "#1f2430"
 BTN = {"bg": "#2f3646", "fg": "white", "activebackground": "#465066", "activeforeground": "white",
@@ -65,6 +66,8 @@ class GateGuardApp:
         self.photo = None
         self.last_disp = -1
         self.events = []
+        self.jobs = {}  # 이벤트 ID → 녹화 중/직후 영상(메모리) — 최근 몇 개만
+        self.player = None
         self.banner_until = 0.0
         self.banner_text = ""
         self.blink = False
@@ -123,7 +126,7 @@ class GateGuardApp:
         tk.Frame(bar, width=14, bg=DARK).pack(side="left")
         button("시험 경보", self.test_alarm)
         button("설정", self.open_settings)
-        button("녹화 폴더", lambda: open_path(data_dir("records")))
+        button("녹화 폴더", lambda: open_path(self.monitor.records_root()))
 
         main = tk.Frame(self.root, bg=DARK)
         main.pack(side="top", fill="both", expand=True)
@@ -170,18 +173,19 @@ class GateGuardApp:
         self.lbl_counts = ttk.Label(cnt, text="통과선 없음", justify="left")
         self.lbl_counts.pack(anchor="w")
 
-        evf = ttk.LabelFrame(side, text="경보 이벤트 (더블클릭: 사진)", padding=6)
+        evf = ttk.LabelFrame(side, text="경보 이벤트 (더블클릭: 영상 재생)", padding=6)
         evf.pack(fill="both", expand=True, pady=(6, 0))
         self.ev_list = tk.Listbox(evf, height=10, activestyle="none", selectbackground="#ffcc66",
                                   selectforeground="black")
         sb = ttk.Scrollbar(evf, orient="vertical", command=self.ev_list.yview)
         self.ev_list.configure(yscrollcommand=sb.set)
         self.ev_list.pack(side="top", fill="both", expand=True)
-        self.ev_list.bind("<Double-Button-1>", lambda _e: self.open_selected("snapshot"))
+        self.ev_list.bind("<Double-Button-1>", lambda _e: self.replay_selected())
         row = ttk.Frame(evf)
         row.pack(fill="x", pady=(4, 0))
-        ttk.Button(row, text="사진 보기", command=lambda: self.open_selected("snapshot")).pack(side="left")
-        ttk.Button(row, text="영상 보기", command=lambda: self.open_selected("clip")).pack(side="left", padx=4)
+        ttk.Button(row, text="▶ 영상 재생", command=self.replay_selected).pack(side="left")
+        ttk.Button(row, text="사진 보기", command=lambda: self.open_selected("snapshot")).pack(side="left", padx=4)
+        ttk.Button(row, text="파일 위치", command=self.open_selected_folder).pack(side="left")
 
         logf = ttk.LabelFrame(side, text="로그", padding=4)
         logf.pack(fill="x", pady=(6, 0))
@@ -789,7 +793,7 @@ class GateGuardApp:
                 return
             kind = item[0]
             if kind == "event":
-                self._on_event(item[1])
+                self._on_event(item[1], item[2] if len(item) > 2 else None)
             elif kind == "clip":
                 for ev in self.events:
                     if ev["id"] == item[1]:
@@ -797,7 +801,13 @@ class GateGuardApp:
             elif kind == "log":
                 self.log(item[1], to_file=False)
 
-    def _on_event(self, ev):
+    def _on_event(self, ev, job=None):
+        if job is not None:
+            self.jobs[ev["id"]] = job
+            for old in list(self.jobs)[:-4]:  # 메모리 보호: 최근 4개만 메모리 재생
+                self.jobs.pop(old, None)
+            if self.config["record"].get("auto_play", True):
+                self.play_event(ev, job)
         self.events.insert(0, ev)
         del self.events[300:]
         stamp = time.strftime("%H:%M:%S", time.localtime(ev["t"]))
@@ -869,6 +879,41 @@ class GateGuardApp:
             self.root.after(400, self._blink)
 
     # ------------------------------------------------------------------ 기타
+    # ------------------------------------------------------------------ 이벤트 영상
+    def play_event(self, ev, job=None):
+        if self.player is None:
+            self.player = EventPlayer(self.root, open_path)
+        source = None
+        if job is not None:
+            source = LiveClipSource(job, self.config["record"].get("post_sec", 10))
+        elif ev.get("clip") and os.path.exists(ev["clip"]):
+            pre = ev.get("clip_pre_sec", self.config["record"].get("pre_sec", 10))
+            source = FileClipSource(ev["clip"], pre)
+            if not source.ok:
+                source.close()
+                source = None
+        if source is None:
+            if not open_path(ev.get("snapshot", "")):
+                messagebox.showinfo("이벤트 영상", "재생할 영상이 없습니다 (영상 신호 끊김 알림 등).", parent=self.root)
+            return
+        self.player.play(ev, source)
+
+    def replay_selected(self):
+        sel = self.ev_list.curselection()
+        if not sel or sel[0] >= len(self.events):
+            return
+        ev = self.events[sel[0]]
+        self.play_event(ev, self.jobs.get(ev["id"]))
+
+    def open_selected_folder(self):
+        sel = self.ev_list.curselection()
+        if not sel or sel[0] >= len(self.events):
+            return
+        ev = self.events[sel[0]]
+        path = ev.get("clip") or ev.get("snapshot")
+        if path:
+            open_path(os.path.dirname(path))
+
     def open_selected(self, key):
         sel = self.ev_list.curselection()
         if not sel or sel[0] >= len(self.events):
