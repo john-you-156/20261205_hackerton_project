@@ -106,6 +106,7 @@ build.bat
 5. 옮기기 쉽게 **`dist\GateGuard.zip`** 으로 압축
 
 코드를 고친 뒤 다시 빌드할 때는 `git pull` 후 `build.bat` 만 다시 실행하면 됩니다.
+압축만 다시 하려면 `make_zip.bat` (빌드 없이 몇 초). 압축이 안 되면 `dist\GateGuard` **폴더째** 복사해도 똑같이 실행됩니다.
 
 > **폴더 경로는 영어로** 두세요(예: `C:\GateGuard`). 한글 경로에서는 OpenCV 영상 저장이 실패할 수 있습니다(앱이 ASCII 임시 폴더로 우회하긴 합니다).
 

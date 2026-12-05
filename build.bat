@@ -69,9 +69,7 @@ if exist "models\yolov8n.onnx" (
 copy /y README.md "dist\GateGuard\" >nul
 > "dist\GateGuard\run_demo.bat" echo @start "" "%%~dp0GateGuard.exe" --demo
 
-echo.
-echo [ZIP] Packing dist\GateGuard.zip for copying to the PC that will run it ...
-powershell -NoProfile -Command "Compress-Archive -Path 'dist\GateGuard' -DestinationPath 'dist\GateGuard.zip' -Force"
+call make_zip.bat nopause
 
 echo.
 echo ==========================================================
