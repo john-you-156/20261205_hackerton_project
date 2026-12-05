@@ -178,7 +178,8 @@ class SettingsDialog(_Modal):
             "c_h_tol": tk.IntVar(value=int(col["h_tol"])),
             "c_s_tol": tk.IntVar(value=int(col["s_tol"])),
             "c_v_tol": tk.IntVar(value=int(col["v_tol"])),
-            "c_ratio": tk.IntVar(value=int(round(col["ratio"] * 100))),
+            "c_min_px": tk.IntVar(value=int(col.get("min_pixels", 15))),
+            "c_match": tk.IntVar(value=int(round(col.get("match_score", 0.45) * 100))),
             "c_hold": tk.DoubleVar(value=col["hold_sec"]),
             "c_ignore": tk.BooleanVar(value=bool(col["ignore_initial"])),
             "sensitivity": tk.IntVar(value=int(d["sensitivity"])),
@@ -253,14 +254,16 @@ class SettingsDialog(_Modal):
         self._row(f, 0, "기본 감지 색", swatch_row)
         self._set_color(self.color_hsv)
         ttk.Label(f, foreground="#555", justify="left",
-                  text="현장 경고등 색은 메인 화면의 '색상 추출(스포이드)'로 불이 켜졌을 때 찍는 것이 가장 정확합니다.").grid(
+                  text="가장 정확한 방법: 메인 화면 '◎ 켜짐 학습'(불빛 드래그) + '○ 정상 상태 학습'.\n"
+                       "아래 기본 색·픽셀 수는 아직 학습하지 않은 박스에만 쓰입니다.").grid(
             row=1, column=0, columnspan=3, sticky="w", pady=(0, 8))
         self._row(f, 2, "색상(H) 허용 범위 ±", self._spin("c_h_tol", 1, 40, 1), "넓히면 주황·분홍도 인정")
         self._row(f, 3, "채도 허용", self._spin("c_s_tol", 0, 200, 5), "불빛이 하얗게 번지면 늘리기")
         self._row(f, 4, "밝기 허용", self._spin("c_v_tol", 0, 200, 5), "어둡게 찍히면 늘리기")
-        self._row(f, 5, "불 켜짐 기준(%)", self._spin("c_ratio", 1, 90, 1), "박스 면적 중 같은 색 비율")
-        self._row(f, 6, "켜짐 지속 시간(초)", self._spin("c_hold", 0.0, 5, 0.1), "깜빡임은 0.6초 안이면 계속 켜진 것으로 봄")
-        self._row(f, 7, "이미 켜져 있던 불 무시", lambda p: ttk.Checkbutton(p, variable=self.v["c_ignore"]),
+        self._row(f, 5, "학습 안 된 박스: 최소 픽셀", self._spin("c_min_px", 1, 5000, 1), "기본 색 픽셀이 이 이상이면 켜짐")
+        self._row(f, 6, "학습된 박스: 일치 기준(%)", self._spin("c_match", 10, 95, 5), "학습한 불빛과 닮은 정도 (낮추면 민감)")
+        self._row(f, 7, "켜짐 지속 시간(초)", self._spin("c_hold", 0.0, 5, 0.1), "깜빡임은 0.6초 안이면 계속 켜진 것으로 봄")
+        self._row(f, 8, "이미 켜져 있던 불 무시", lambda p: ttk.Checkbutton(p, variable=self.v["c_ignore"]),
                   "감시 시작 때 켜져 있던 불은 꺼졌다 다시 켜질 때만 경보")
         return f
 
@@ -428,7 +431,9 @@ class SettingsDialog(_Modal):
         col["h_tol"] = max(1, min(89, self._get("c_h_tol", int, col["h_tol"])))
         col["s_tol"] = max(0, self._get("c_s_tol", int, col["s_tol"]))
         col["v_tol"] = max(0, self._get("c_v_tol", int, col["v_tol"]))
-        col["ratio"] = max(1, self._get("c_ratio", int, int(col["ratio"] * 100))) / 100.0
+        col.pop("ratio", None)
+        col["min_pixels"] = max(1, self._get("c_min_px", int, col.get("min_pixels", 15)))
+        col["match_score"] = max(10, min(95, self._get("c_match", int, int(col.get("match_score", 0.45) * 100)))) / 100.0
         col["hold_sec"] = max(0.0, self._get("c_hold", float, col["hold_sec"]))
         col["ignore_initial"] = bool(self.v["c_ignore"].get())
         d["sensitivity"] = max(1, min(100, self._get("sensitivity", int, d["sensitivity"])))

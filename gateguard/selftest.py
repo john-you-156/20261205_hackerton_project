@@ -1,7 +1,10 @@
 """화면 없이 감지 엔진을 점검한다:  python main.py --selftest [영상파일]
 
-영상을 지정하지 않으면 합성 개찰구 영상을 만들어 꼬리물기 1회, 빨간불(경고등) 2회 경보가
-정확히 나는지 확인한다(카메라 없이 L540 에서 설치 확인용).
+영상을 지정하지 않으면 합성 개찰구 영상을 만들어 두 가지 방식으로 확인한다(카메라 없이 설치 확인용).
+  1) 기본 색 판정  : 경고등에 딱 맞춘 박스 + 기본 빨강
+  2) 학습 판정     : 일부러 크게 그린 박스(사람이 지나가는 통로까지 포함) + 켜짐/정상 학습
+     → 주황 옷 승객이 박스를 지나가도 오경보 없이 경고등만 잡아야 통과
+각각 꼬리물기 1회, 빨간불 2회 경보가 정확히 나는지 본다.
 """
 import os
 import queue
@@ -10,27 +13,19 @@ import tempfile
 import time
 
 import cv2
+import numpy as np
 
 
-def run_selftest(video=None, keep=False):
-    home = tempfile.mkdtemp(prefix="gateguard_selftest_")
-    os.environ["GATEGUARD_HOME"] = home
-    from . import demo
-    from .config import Config
+def _frame_at(video, t, fps):
+    cap = cv2.VideoCapture(video)
+    cap.set(cv2.CAP_PROP_POS_FRAMES, int(round(t * fps)))
+    ok, frame = cap.read()
+    cap.release()
+    return frame if ok else None
+
+
+def _run(cfg, video):
     from .pipeline import Monitor
-
-    use_demo = video is None
-    if use_demo:
-        video = os.path.join(home, "demo_gate.mp4")
-        print("합성 시연 영상 생성:", video)
-        demo.make_demo_video(video)
-
-    cfg = Config(os.path.join(home, "config.json"))
-    cfg["notify"]["telegram_enabled"] = False
-    cfg["notify"]["ntfy_enabled"] = False
-    cfg["alarm"]["enabled"] = False
-    if use_demo:
-        demo.apply_preset(cfg)
 
     ui_q = queue.Queue()
     mon = Monitor(cfg, ui_queue=ui_q, enable_sound=False)
@@ -41,44 +36,118 @@ def run_selftest(video=None, keep=False):
     mon.clock = lambda: fake["t"]
     mon.arm(True)
     n = 0
+    frame = None
     t0 = time.time()
     while True:
-        ok, frame = cap.read()
+        ok, img = cap.read()
         if not ok:
             break
+        frame = img
         fake["t"] += 1.0 / fps
         mon._process(frame)
         n += 1
     elapsed = time.time() - t0
-    # 남은 녹화 마무리
-    for _ in range(int(fps * (mon.recorder.post_sec + 1))):
+    for _ in range(int(fps * (mon.recorder.post_sec + 1))):  # 남은 녹화 마무리
         fake["t"] += 1.0 / fps
-        mon.recorder.push(frame, fake["t"])
+        if frame is not None:
+            mon.recorder.push(frame, fake["t"])
     time.sleep(1.5)
-
     events = []
     while not ui_q.empty():
         item = ui_q.get()
         if item[0] == "event":
             events.append(item[1])
-    print(f"\n처리 프레임 {n}개, {elapsed:.1f}초 → 처리 속도 {n / max(elapsed, 1e-6):.1f} fps")
+    print(f"  처리 프레임 {n}개, {elapsed:.1f}초 → 처리 속도 {n / max(elapsed, 1e-6):.1f} fps")
     for ev in events:
-        rel = ev["t"] - t_start
-        print(f"  [{rel:5.1f}s] {ev['kind']:<22} {ev['name']:<10} {ev.get('detail', '')}")
+        print(f"  [{ev['t'] - t_start:5.1f}s] {ev['kind']:<22} {ev['name']:<12} {ev.get('detail', '')}")
     for rule in mon.rules.line_rules:
         print(f"  {rule.name}: A→B {rule.counts['AtoB']}회, B→A {rule.counts['BtoA']}회")
     clips = [e["clip"] for e in events if e.get("clip")]
     saved = [c for c in clips if os.path.exists(c)]
     print(f"  스냅샷 {sum(1 for e in events if e.get('snapshot'))}개, 녹화 {len(saved)}/{len(clips)}개 저장")
+    return events
+
+
+def _learned_zones(video, fps):
+    """크게 그린 박스 + 켜짐/정상 학습 (사용자가 화면에서 하는 것과 같은 절차)."""
+    from . import demo, learn
+    from . import geometry as geo
+
+    off = _frame_at(video, 1.0, fps)
+    zones = []
+    for i, (y0, y1) in enumerate(demo.CABINETS):
+        pts = [demo._n(380, y0 - 10), demo._n(620, y0 - 10), demo._n(620, y1 + 35), demo._n(380, y1 + 35)]
+        zones.append({"id": i + 1, "name": f"{i + 1}번 게이트(학습)", "mode": "color", "points": pts})
+    # 정상 학습: 박스마다 평소 화면 저장
+    for z in zones:
+        box = np.round(geo.to_px(z["points"], demo.W, demo.H)).astype(np.int32)
+        x, y, w, h = cv2.boundingRect(box)
+        name = f"selftest_zone{z['id']}_off.png"
+        learn.save_png(os.path.join(learn.learn_dir(), name), off[y:y + h, x:x + w])
+        z["learn"] = {"off": name, "on": []}
+    # 켜짐 학습: 경고등이 켜진 장면에서 불빛 범위를 드래그한 것처럼
+    for gate, t in ((1, 18.05), (2, 24.05)):
+        frame = _frame_at(video, t, fps)
+        y0, y1 = demo.CABINETS[gate - 1]
+        cy = (y0 + y1) // 2
+        sample, err = learn.learn_on(frame, (demo.LAMP_X - 14, cy - 14, demo.LAMP_X + 14, cy + 14), off)
+        if sample is None:
+            raise RuntimeError(err)
+        zones[gate - 1]["learn"]["on"].append(sample)
+        print(f"  {gate}번 켜짐 학습: {learn.hue_name(sample['color']['hsv'])} {sample['color']}")
+    return zones
+
+
+def run_selftest(video=None, keep=False):
+    home = tempfile.mkdtemp(prefix="gateguard_selftest_")
+    os.environ["GATEGUARD_HOME"] = home
+    from . import demo
+    from .config import Config
+
+    use_demo = video is None
+    if use_demo:
+        video = os.path.join(home, "demo_gate.mp4")
+        print("합성 시연 영상 생성:", video)
+        demo.make_demo_video(video)
+
+    def base_cfg(name):
+        cfg = Config(os.path.join(home, name))
+        cfg["notify"]["telegram_enabled"] = False
+        cfg["notify"]["ntfy_enabled"] = False
+        cfg["alarm"]["enabled"] = False
+        return cfg
+
+    if not use_demo:
+        print("\n[영상 점검] (ROI 없음 → 처리 속도만 확인)")
+        _run(base_cfg("config.json"), video)
+        print("결과 폴더:", home)
+        return 0
+
+    cap = cv2.VideoCapture(video)
+    fps = cap.get(cv2.CAP_PROP_FPS) or 15.0
+    cap.release()
+
+    passes = []
+    cfg1 = base_cfg("config_basic.json")
+    demo.apply_preset(cfg1)
+    passes.append(("1) 기본 색 판정 (경고등에 맞춘 작은 박스)", cfg1))
+    cfg2 = base_cfg("config_learned.json")
+    demo.apply_preset(cfg2)
+    print("\n[학습 준비]")
+    cfg2["zones"] = _learned_zones(video, fps)
+    passes.append(("2) 학습 판정 (통로까지 덮는 큰 박스 + 켜짐/정상 학습)", cfg2))
 
     result = 0
-    if use_demo:
-        got = [e["type"] for e in events]
-        if sorted(got) == sorted(demo.EXPECTED):
-            print("\n결과: 통과 ✅ (꼬리물기 1회, 빨간불 2회, 오경보 없음)")
+    for title, cfg in passes:
+        print(f"\n[{title}]")
+        got = sorted(e["type"] for e in _run(cfg, video))
+        if got == sorted(demo.EXPECTED):
+            print("  → 통과 ✅ (꼬리물기 1회, 빨간불 2회, 오경보 없음)")
         else:
-            print(f"\n결과: 확인 필요 ❌  기대 {demo.EXPECTED}, 실제 {got}")
+            print(f"  → 확인 필요 ❌  기대 {sorted(demo.EXPECTED)}, 실제 {got}")
             result = 1
+
+    print("\n결과:", "통과 ✅" if result == 0 else "확인 필요 ❌")
     print("결과 폴더:", home)
     if not keep and result == 0:
         shutil.rmtree(home, ignore_errors=True)

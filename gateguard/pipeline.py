@@ -158,6 +158,11 @@ class Monitor:
         with self._lock:
             return self._clean
 
+    def get_frame_pair(self):
+        """화면에 보여줄 영상과 같은 순간의 깨끗한 영상을 함께 (학습은 사용자가 본 그 장면으로)."""
+        with self._lock:
+            return self._display, self._clean, self._display_id
+
     def work_size(self):
         return self._work_size
 

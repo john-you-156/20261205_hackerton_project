@@ -1,8 +1,9 @@
 """무단통과 판정 규칙.
 
 1) 빨간불 ROI 박스 : 게이트 경고등(무단통과 시 빨갛게 켜지는 표시등)을 박스로 지정.
-                    박스 안에 지정한 색(기본 빨강, 현장에서 색상 추출로 변경)이 일정 비율 이상
-                    켜지면 '경고등 감지'. 감시 시작 때 이미 켜져 있던 불은 무시한다.
+                    '켜짐 학습'으로 불빛의 색 범위와 형태를 배우면, 그와 닮은 불빛이 나타날 때
+                    '경고등 감지'. 학습 전에는 기본 감지 색 픽셀 수로 판정.
+                    감시 시작 때 이미 켜져 있던 불은 무시한다.
 2) 통과선(노랑)     : 게이트 통로를 가로지르는 선. 선 위 띠와 양옆(A/B) 띠의 움직임 순서로
                     통과 방향을 판단한다.
                     - 같은 방향 통과가 짧은 간격으로 두 번 → '꼬리물기 의심'
@@ -12,13 +13,15 @@
 움직임은 배경차분(MOG2)으로 구한다. CPU 가 약한 L540 에서도 돌도록 판정은 축소 영상에서 한다.
 """
 import collections
+import os
 import time
 
 import cv2
 import numpy as np
 
 from . import geometry as geo
-from .colorutil import DEFAULT_RED_HSV, color_bounds, color_mask
+from . import learn
+from .colorutil import DEFAULT_RED_HSV, color_bounds
 
 EVENT_KINDS = {
     "color": "빨간불 감지 (게이트 경고등)",
@@ -115,7 +118,13 @@ class ZoneRule:
 
 
 class ColorRule:
-    """ROI 박스 안에 지정 색 불빛이 켜졌는지(색 비율) 판정."""
+    """ROI 박스 안 경고등이 켜졌는지 판정.
+
+    - 학습된 박스: 켜짐 예시의 색 범위로 불빛 덩어리를 찾고, 학습한 형태(면적·모양·위치)와
+      닮은 정도(일치 점수)가 기준 이상이면 켜짐.
+    - 학습 안 된 박스: 기본 감지 색 픽셀 수가 기준 이상이면 켜짐(박스 크기와 무관).
+    - 정상(꺼짐) 학습이 있으면 평소에도 같은 색인 부분은 빼고 본다.
+    """
 
     BLINK_GAP = 0.6  # 이보다 짧게 꺼졌다 켜지면(깜빡임) 한 번의 점등으로 본다
 
@@ -133,31 +142,84 @@ class ColorRule:
         self.area = float(cv2.countNonZero(self.mask)) if self.mask.size else 0.0
         self.target = list(zone.get("color_hsv") or color_cfg.get("target_hsv") or DEFAULT_RED_HSV)
         self.custom_color = bool(zone.get("color_hsv"))
-        self.bounds = color_bounds(self.target, color_cfg.get("h_tol", 12), color_cfg.get("s_tol", 90),
-                                   color_cfg.get("v_tol", 90))
-        self.thr = float(color_cfg.get("ratio", 0.08))
+        self.default_bounds = color_bounds(self.target, color_cfg.get("h_tol", 12), color_cfg.get("s_tol", 90),
+                                           color_cfg.get("v_tol", 90))
+        self.min_pixels = int(color_cfg.get("min_pixels", 15))
+        self.match_score = float(color_cfg.get("match_score", 0.45))
         self.hold = float(color_cfg.get("hold_sec", 0.2))
         self.ignore_initial = bool(color_cfg.get("ignore_initial", True))
         self.cooldown = float(params["cooldown_sec"])
+        learn_cfg = zone.get("learn") or {}
+        self.shapes = []
+        for sample in (learn_cfg.get("on") or [])[-learn.MAX_ON_SAMPLES:]:
+            try:
+                self.shapes.append(learn.LearnedShape(sample, work_w, work_h, self.rect))
+            except (KeyError, TypeError, ValueError):
+                continue
+        self.learned = bool(self.shapes)
+        if self.learned:
+            self.target = list(learn_cfg["on"][-1]["color"]["hsv"])
+        self.off_hsv = None
+        off_file = learn_cfg.get("off")
+        if off_file and self.mask.size:
+            off = learn.load_png(os.path.join(learn.learn_dir(), off_file))
+            if off is not None:
+                if off.shape[:2] != self.mask.shape[:2]:
+                    off = cv2.resize(off, (self.mask.shape[1], self.mask.shape[0]))
+                self.off_hsv = cv2.cvtColor(off, cv2.COLOR_BGR2HSV)
+        self.off_default = self._off_mask(self.default_bounds)
+        for s in self.shapes:
+            s.off_mask = self._off_mask(s.bounds)
         self.first = True
         self.lit = False
         self.start = None
         self.off_since = None
         self.fired = False
         self.last_fire = -1e9
-        self.ratio = 0.0
+        self.score = 0.0
+        self.pixels = 0
+        self.best_box = None
         self.alert_until = 0.0
 
+    def _off_mask(self, bounds):
+        if self.off_hsv is None:
+            return None
+        return cv2.bitwise_not(cv2.dilate(learn.lamp_mask(self.off_hsv, bounds), learn.KERNEL5))
+
+    def _masked(self, hsv, bounds, off_keep):
+        m = cv2.bitwise_and(learn.lamp_mask(hsv, bounds), self.mask)
+        if off_keep is not None:
+            m = cv2.bitwise_and(m, off_keep)
+        return m
+
     def measure(self, work):
+        """켜짐 여부 판단 값 계산. 반환: True/False (켜짐)."""
         x1, y1, x2, y2 = self.rect
+        self.best_box = None
         if self.area <= 0 or x2 <= x1 or y2 <= y1:
-            return 0.0
-        m = color_mask(work[y1:y2, x1:x2], self.bounds)
-        return float(cv2.countNonZero(cv2.bitwise_and(m, self.mask))) / self.area
+            self.score, self.pixels = 0.0, 0
+            return False
+        hsv = cv2.cvtColor(work[y1:y2, x1:x2], cv2.COLOR_BGR2HSV)
+        if self.learned:
+            best, box = 0.0, None
+            for s in self.shapes:
+                sc, bx = s.score(self._masked(hsv, s.bounds, s.off_mask))
+                if sc > best:
+                    best, box = sc, bx
+            self.score = best
+            if box is not None:
+                self.best_box = (box[0] + x1, box[1] + y1, box[2], box[3])
+            return best >= self.match_score
+        m = self._masked(hsv, self.default_bounds, self.off_default)
+        self.pixels = int(cv2.countNonZero(m))
+        self.score = min(1.0, self.pixels / max(1.0, float(self.min_pixels)))
+        if self.pixels:
+            bx, by, bw, bh = cv2.boundingRect(m)
+            self.best_box = (bx + x1, by + y1, bw, bh)
+        return self.pixels >= self.min_pixels
 
     def update(self, work, t):
-        self.ratio = self.measure(work)
-        lit = self.ratio >= self.thr
+        lit = self.measure(work)
         if self.first:
             self.first = False
             if lit and self.ignore_initial:
@@ -168,15 +230,16 @@ class ColorRule:
             if self.start is None:
                 self.start = t
             if not self.fired and t - self.start >= self.hold and t - self.last_fire >= self.cooldown:
+                how = f"학습 일치 {self.score:.0%}" if self.learned else f"지정 색 {self.pixels}px"
                 return {
                     "type": "color",
                     "rule": "color",
                     "rule_id": self.id,
                     "name": self.name,
-                    "detail": f"지정 색 일치 {self.ratio:.0%} ({t - self.start:.1f}초 지속)",
+                    "detail": f"{how} ({t - self.start:.1f}초 지속)",
                     "needs_ai": False,
                 }
-        elif self.ratio < self.thr * 0.5:
+        else:
             self.lit = False
             # 깜빡이는 경고등은 짧게 꺼져도 같은 불로 본다
             if self.off_since is None:

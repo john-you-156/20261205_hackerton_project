@@ -141,16 +141,25 @@ def draw_rois(frame, zones, lines, rules=None, now=None, color_cfg=None):
             TEXT.put(frame, label, (top[0], top[1] - 4), 15, WHITE, RED, anchor="lb")
             continue
         rule = color_state.get(z["id"])
-        target = z.get("color_hsv") or default_hsv
+        target = rule.target if rule is not None else (z.get("color_hsv") or default_hsv)
         swatch = hsv_to_bgr(target)
         lit = rule is not None and rule.lit
         alert = rule is not None and rule.alert_until > now
         cv2.polylines(frame, [pts], True, swatch, 4 if (lit or alert) else 2, cv2.LINE_AA)
         if not lit:
             cv2.polylines(frame, [pts], True, WHITE, 1, cv2.LINE_AA)
+        if rule is not None and rule.best_box is not None and (lit or rule.score >= 0.2):
+            bx, by, bw, bh = rule.best_box
+            cv2.rectangle(frame, (bx - 3, by - 3), (bx + bw + 3, by + bh + 3), GREEN if lit else (160, 160, 160), 2)
         label = z.get("name") or f"빨간불 {z['id']}"
         if rule is not None:
-            label += f" {rule.ratio:.0%}" + (" ON" if lit else "")
+            if rule.learned:
+                label += f" [학습{len(rule.shapes)}] 일치 {rule.score:.0%}"
+            else:
+                label += f" {rule.pixels}px"
+            if rule.off_hsv is not None:
+                label += " ·배경"
+            label += " ON" if lit else ""
         tw, th = TEXT.put(frame, label, (top[0] + 16, top[1] - 4), 14, WHITE, (40, 40, 40), anchor="lb")
         sx, sy = int(top[0]), int(top[1] - 4 - th)
         cv2.rectangle(frame, (sx, sy), (sx + 14, sy + th), swatch, -1)

@@ -23,7 +23,7 @@ DEFAULTS = {
     "calib": None,
     "work_width": 960,
     # ROI 박스: {"id": 1, "name": "빨간불 1", "points": [[x, y] x4], "mode": "color",
-    #            "color_hsv": [h, s, v] (없으면 기본 감지 색 사용)}
+    #            "learn": {"on": [켜짐 예시(색 범위+형태)...], "off": "정상 화면 png 파일명"}}
     # mode "color" = 빨간불(경고등) 색상 감지, "motion" = 움직임(침입) 감지
     "zones": [],
     "lines": [],  # {"id": 1, "name": "통과선 1", "p1": [x, y], "p2": [x, y], "allowed": "both"}
@@ -45,7 +45,8 @@ DEFAULTS = {
         "h_tol": 12,                  # 색상(H) 허용 범위 ±
         "s_tol": 90,                  # 채도 허용(목표보다 이만큼 낮아도 인정)
         "v_tol": 90,                  # 밝기 허용(목표보다 이만큼 어두워도 인정)
-        "ratio": 0.08,                # ROI 면적 중 같은 색 비율이 이 이상이면 '불 켜짐'
+        "min_pixels": 15,             # (학습 안 된 박스) 지정 색 픽셀이 이 이상이면 '불 켜짐'
+        "match_score": 0.45,          # (학습된 박스) 학습한 불빛과 닮은 정도가 이 이상이면 '불 켜짐'
         "hold_sec": 0.2,              # 이 시간 이상 켜져 있으면 경보
         "ignore_initial": True,       # 감시 시작 때 이미 켜져 있던 불은 무시(새로 켜질 때만 경보)
     },
