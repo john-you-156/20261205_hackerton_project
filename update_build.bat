@@ -1,6 +1,6 @@
 @echo off
 setlocal
-rem ===== L540: double-click this file to update + build + copy to USB =====
+rem ===== L540: double-click this file to update + build + send the ZIP (cloud folder / USB) =====
 rem git pull can change this very file while it runs, so run a temp copy instead.
 if /i not "%~1"=="--from-temp" (
   copy /y "%~f0" "%TEMP%\gg_update_build.bat" >nul
@@ -33,9 +33,9 @@ if errorlevel 1 (
 
 echo.
 echo ==========================================================
-echo   [3/3] Copy GateGuard.zip to the USB drive
+echo   [3/3] Send GateGuard.zip (cloud folder / USB)
 echo ==========================================================
 powershell -NoProfile -ExecutionPolicy Bypass -File "tools\copy_to_usb.ps1"
 echo.
-echo Done. Plug the USB into the Victus and press the [Update] button in GateGuard.
+echo Done. On the Victus, press the [Update] button in GateGuard.
 pause

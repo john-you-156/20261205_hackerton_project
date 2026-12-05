@@ -947,14 +947,15 @@ class GateGuardApp:
         t.configure(state="disabled")
 
     def run_update(self):
-        """USB·다운로드·바탕화면의 최신 GateGuard.zip 으로 업데이트 (update.bat 실행 후 종료)."""
+        """클라우드 폴더·다운로드·카톡 받은 파일·USB 의 최신 GateGuard.zip 으로 업데이트 (update.bat 실행 후 종료)."""
         script = os.path.join(base_dir(), "update.bat")
         if not os.path.exists(script):
             messagebox.showinfo("업데이트", "업데이트는 L540에서 빌드한 GateGuard.exe 폴더에서 쓸 수 있습니다.\n"
                                 "(이 폴더에 update.bat 이 없습니다)", parent=self.root)
             return
         if not messagebox.askyesno(
-                "업데이트", "USB·다운로드·바탕화면에서 가장 최근 GateGuard.zip 을 찾아 업데이트합니다.\n"
+                "업데이트", "가장 최근 GateGuard.zip 을 찾아 업데이트합니다.\n"
+                "(구글 드라이브·OneDrive 의 GateGuard_release, 다운로드, 바탕화면, 카카오톡 받은 파일, USB)\n\n"
                 "프로그램이 잠시 꺼졌다가 자동으로 다시 켜집니다.\n(ROI·설정·학습·녹화는 그대로 유지)\n\n진행할까요?",
                 parent=self.root):
             return

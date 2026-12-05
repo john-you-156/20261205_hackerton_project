@@ -1,10 +1,31 @@
 ﻿# GateGuard 업데이트 (Victus)
-# USB·다운로드·바탕화면·이 폴더에서 가장 최근 GateGuard.zip 을 찾아 이 폴더에 덮어쓰고 다시 실행한다.
+# 구글 드라이브/OneDrive 의 GateGuard_release, USB, 다운로드, 바탕화면, 카카오톡 받은 파일, 이 폴더에서
+# 가장 최근 GateGuard.zip 을 찾아 이 폴더에 덮어쓰고 다시 실행한다.
 # config.json(ROI·설정·학습값), learn, records, logs 는 건드리지 않는다.
 $ErrorActionPreference = 'Stop'
 $app = Split-Path -Parent $MyInvocation.MyCommand.Path
 Write-Host ''
 Write-Host '=== GateGuard 업데이트 ===' -ForegroundColor Cyan
+
+function Get-SyncFolders {
+    # 두 PC 에 같은 계정으로 켜 둔 클라우드 동기화 폴더(OneDrive, 구글 드라이브)의 GateGuard_release 폴더
+    $list = @()
+    foreach ($v in @($env:OneDrive, $env:OneDriveConsumer, $env:OneDriveCommercial)) {
+        if ($v -and (Test-Path -LiteralPath $v)) { $list += (Join-Path $v 'GateGuard_release') }
+    }
+    foreach ($d in Get-PSDrive -PSProvider FileSystem) {
+        if (-not $d.Root) { continue }
+        foreach ($name in @('내 드라이브', 'My Drive')) {
+            $p = Join-Path $d.Root $name
+            if (Test-Path -LiteralPath $p) { $list += (Join-Path $p 'GateGuard_release') }
+        }
+    }
+    foreach ($name in @('Google Drive', 'Google Drive\내 드라이브', 'Google Drive\My Drive')) {
+        $p = Join-Path $env:USERPROFILE $name
+        if (Test-Path -LiteralPath $p) { $list += (Join-Path $p 'GateGuard_release') }
+    }
+    return @($list | Select-Object -Unique)
+}
 
 function Get-Version($dir) {
     $f = Join-Path $dir 'VERSION.txt'
@@ -12,7 +33,10 @@ function Get-Version($dir) {
     return '(정보 없음)'
 }
 
-$places = @($app, (Join-Path $env:USERPROFILE 'Downloads'), [Environment]::GetFolderPath('Desktop'))
+$docs = [Environment]::GetFolderPath('MyDocuments')
+$places = @($app, (Join-Path $env:USERPROFILE 'Downloads'), [Environment]::GetFolderPath('Desktop'),
+            (Join-Path $docs '카카오톡 받은 파일'), (Join-Path $env:USERPROFILE 'Downloads\KakaoTalk'))
+$places += Get-SyncFolders
 foreach ($d in Get-PSDrive -PSProvider FileSystem) { if ($d.Root) { $places += $d.Root } }
 $srcFile = Join-Path $app 'update_source.txt'
 if (Test-Path -LiteralPath $srcFile) {
@@ -27,7 +51,8 @@ foreach ($p in $places) {
 }
 if ($cands.Count -eq 0) {
     Write-Host 'GateGuard.zip 을 찾지 못했습니다.' -ForegroundColor Yellow
-    Write-Host 'USB 를 꽂았는지, 또는 다운로드/바탕화면/이 폴더에 GateGuard.zip 이 있는지 확인하세요.'
+    Write-Host '카카오톡·메일로 받은 GateGuard.zip 을 [다운로드] 또는 [바탕화면]에 저장했는지 확인하세요.'
+    Write-Host '(구글 드라이브/OneDrive 를 쓰면 GateGuard_release 폴더, USB 도 자동으로 찾습니다)'
     exit 1
 }
 $zip = $cands | Sort-Object LastWriteTime -Descending | Select-Object -First 1
