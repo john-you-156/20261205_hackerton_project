@@ -34,6 +34,13 @@ BTN = {"bg": "#2f3646", "fg": "white", "activebackground": "#465066", "activefor
 
 TWO_POINT = ("line", "rect", "learn", "pick", "entry")
 
+ZOOM_HINT = "   |   🔍 휠: 확대·축소, 오른쪽 버튼 끌기: 이동, 0 키: 원래 크기"
+LOUPE_MODES = ("learn", "pick", "rect", "calib", "entry")  # 커서 옆 돋보기 창을 띄우는 설정
+LOUPE_PX = 180   # 돋보기 창 크기(화면 픽셀)
+LOUPE_MAG = 6    # 돋보기 배율(영상 1픽셀 → 6픽셀)
+LOUPE_HIDE_SCALE = 4.0  # 화면이 이미 이만큼 확대돼 있으면 돋보기 창은 숨김
+MAX_ZOOM = 8.0
+
 HINTS = {
     "view": "ROI 위에서 마우스 오른쪽 클릭 → 이름 변경 / 색상 추출 / 삭제   |   Space: 알람 해제",
     "rect": "빨간불 ROI: 경고등(표시등)을 감싸도록 드래그해서 박스를 그리세요. 박스는 불빛에 딱 맞게 작게! (Esc 취소)",
@@ -45,6 +52,7 @@ HINTS = {
     "line": "통과선: 통로를 가로질러 드래그(또는 두 점 클릭). A쪽→B쪽이 통과 방향 기준이 됩니다 (Esc 취소)",
     "calib": "화면 보정: CCTV 화면(또는 분할화면 한 칸)의 네 모서리를 클릭 (Esc 취소)",
 }
+HINTS = {k: v + ZOOM_HINT for k, v in HINTS.items()}
 
 
 def build_version():
@@ -78,7 +86,14 @@ class GateGuardApp:
         self.draft = []
         self.mouse = None
         self.press_xy = None
-        self.view = None  # (scale, ox, oy, w, h)
+        self.view = None  # (scale, ox, oy, w, h): 캔버스 x = ox + 영상 x × scale (확대·이동 포함)
+        self.zoom = 1.0           # 화면 확대 배율(휠)
+        self.zoom_c = (0.5, 0.5)  # 확대 중심(영상 비율 좌표)
+        self._last_shown = None   # 마지막으로 그린 영상(확대·돋보기를 새 프레임 없이 다시 그릴 때)
+        self._last_clean = None   # 같은 순간의 원본(글자·박스 없음) — 돋보기·학습 확대 화면용
+        self._pan = None
+        self._loupe_photo = None
+        self._loupe_t = 0.0
         self.photo = None
         self.last_disp = -1
         self.events = []
@@ -112,6 +127,7 @@ class GateGuardApp:
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         root.bind("<space>", lambda _e: self.ack_alarm())
         root.bind("<Escape>", lambda _e: self.cancel_draw())
+        root.bind("<Key-0>", lambda _e: self.reset_zoom())
         self.monitor.start()
         root.after(30, self._tick)
         root.after(400, self._blink)
@@ -180,7 +196,15 @@ class GateGuardApp:
         c.bind("<B1-Motion>", self.on_drag)
         c.bind("<ButtonRelease-1>", self.on_release)
         c.bind("<Motion>", self.on_motion)
-        c.bind("<Button-3>", self.on_right)
+        c.bind("<Leave>", lambda _e: self._hide_loupe())
+        # 확대(돋보기): 휠 = 확대·축소, 오른쪽/가운데 버튼 끌기 = 이동, 오른쪽 클릭(안 끌면) = ROI 메뉴
+        c.bind("<MouseWheel>", self.on_wheel)
+        c.bind("<Button-4>", self.on_wheel)
+        c.bind("<Button-5>", self.on_wheel)
+        for btn in ("2", "3"):
+            c.bind(f"<Button-{btn}>", self.on_pan_start)
+            c.bind(f"<B{btn}-Motion>", self.on_pan_move)
+            c.bind(f"<ButtonRelease-{btn}>", self.on_pan_end)
 
         side = tk.Frame(main, bg="#eef0f4", width=320)
         side.pack(side="right", fill="y", padx=(3, 6), pady=(0, 6))
@@ -251,6 +275,7 @@ class GateGuardApp:
     def connect(self, src):
         if self.connecting:
             return
+        self.zoom, self.zoom_c = 1.0, (0.5, 0.5)
         self.config["source"] = src
         self.config.save()
         self.connecting = True
@@ -345,6 +370,8 @@ class GateGuardApp:
         self.canvas.configure(cursor="tcross" if mode in ("pick", "learn") else "crosshair",
                               highlightthickness=3, highlightbackground="#f5c518")
         self._refresh_mode_buttons()
+        if self.zoom > 1.0:
+            self._rerender()
 
     def toggle_mode(self, mode):
         """같은 버튼을 다시 누르면 설정 모드를 끝낸다."""
@@ -383,6 +410,9 @@ class GateGuardApp:
         self.press_xy = None
         self.learn_target = None
         self.canvas.delete("draft")
+        self._hide_loupe()
+        if self.zoom > 1.0:
+            self._rerender()
         self.canvas.configure(cursor="crosshair", highlightthickness=0)
         self.hint.configure(text=HINTS["view"], bg="#11141b")
         self._refresh_mode_buttons()
@@ -464,6 +494,7 @@ class GateGuardApp:
         self.mouse = (e.x, e.y)
         if self.mode in TWO_POINT:
             self._redraw_draft()
+        self._update_loupe()
 
     def on_release(self, e):
         if self.mode not in TWO_POINT or len(self.draft) != 1 or self.press_xy is None:
@@ -478,6 +509,13 @@ class GateGuardApp:
         self.mouse = (e.x, e.y)
         if (self.mode in TWO_POINT or self.mode == "calib") and self.draft:
             self._redraw_draft()
+        now = time.time()
+        if now - self._loupe_t >= 0.015:
+            self._loupe_t = now
+            self._update_loupe()
+        elif not getattr(self, "_loupe_pending", False):  # 마우스를 멈춘 마지막 위치도 반영
+            self._loupe_pending = True
+            self.root.after(25, self._loupe_trailing)
 
     def on_right(self, e):
         if self.mode != "view" or not self.view:
@@ -583,6 +621,7 @@ class GateGuardApp:
         if self.frozen:
             self.frozen_clean = self.shown_clean if self.shown_clean is not None else self.monitor.get_clean()
             self._frozen_roi_ver = self.monitor.roi_version  # 이후 ROI 가 바뀌면 멈춘 장면에 다시 그림
+            self._last_clean = self.frozen_clean
             self.btn_freeze.configure(text="▶ 화면 재생", bg="#8a5a00")
             self.log("화면 정지 (감시는 계속됩니다)", to_file=False)
         else:
@@ -1027,6 +1066,7 @@ class GateGuardApp:
             return
         self.last_disp = did
         self.shown_clean = clean
+        self._last_clean = clean
         self._show_frame(frame)
 
     def _update_frozen(self):
@@ -1035,6 +1075,7 @@ class GateGuardApp:
         if self.frozen_clean is None or ver == self._frozen_roi_ver:
             return
         self._frozen_roi_ver = ver
+        self._last_clean = self.frozen_clean
         disp = self.frozen_clean.copy()
         lines = self.config["lines"] if self.lines_on else []
         try:
@@ -1044,23 +1085,178 @@ class GateGuardApp:
             draw_rois(disp, self.config["zones"], lines, None, time.time(), self.config["color"])
         self._show_frame(disp)
 
+    def _clean_like(self, frame):
+        """frame 과 같은 장면의 원본(글자·박스 없음). 없으면 None."""
+        clean = self._last_clean
+        return clean if clean is not None and clean.shape == frame.shape else None
+
     def _show_frame(self, frame):
+        """영상을 캔버스에 그린다. 확대(zoom>1)면 확대 중심 주변만 크게.
+        켜짐 학습·색 추출 중 확대하면 글자·박스가 불빛을 가리지 않게 원본을 보여 준다."""
+        self._last_shown = frame
+        if self.zoom > 1.0 and self.mode in ("learn", "pick"):
+            frame = self._clean_like(frame) if self._clean_like(frame) is not None else frame
         cw = max(1, self.canvas.winfo_width())
         ch = max(1, self.canvas.winfo_height())
         h, w = frame.shape[:2]
-        s = min(cw / w, ch / h)
-        nw, nh = max(1, int(w * s)), max(1, int(h * s))
-        ox, oy = (cw - nw) // 2, (ch - nh) // 2
-        interp = cv2.INTER_AREA if s < 1 else cv2.INTER_LINEAR
-        rgb = cv2.cvtColor(cv2.resize(frame, (nw, nh), interpolation=interp), cv2.COLOR_BGR2RGB)
+        base = min(cw / w, ch / h)
+        if self.zoom <= 1.0:
+            s = base
+            nw, nh = max(1, int(w * s)), max(1, int(h * s))
+            ox, oy = (cw - nw) // 2, (ch - nh) // 2
+            interp = cv2.INTER_AREA if s < 1 else cv2.INTER_LINEAR
+            img = cv2.resize(frame, (nw, nh), interpolation=interp)
+            pos = (ox, oy)
+        else:
+            s = base * self.zoom
+            vw, vh = min(w, cw / s), min(h, ch / s)
+            x0 = min(max(0.0, self.zoom_c[0] * w - vw / 2), w - vw)
+            y0 = min(max(0.0, self.zoom_c[1] * h - vh / 2), h - vh)
+            self.zoom_c = ((x0 + vw / 2) / w, (y0 + vh / 2) / h)
+            ox = ((cw - w * s) / 2 if w * s < cw else 0.0) - x0 * s
+            oy = ((ch - h * s) / 2 if h * s < ch else 0.0) - y0 * s
+            # 픽셀 i 가 캔버스 [ox + i·s, ox + (i+1)·s) 에 오도록(좌표 변환과 같은 기준)
+            m = np.float32([[s, 0, ox + 0.5 * s - 0.5], [0, s, oy + 0.5 * s - 0.5]])
+            interp = cv2.INTER_NEAREST if s >= 3 else cv2.INTER_LINEAR
+            img = cv2.warpAffine(frame, m, (cw, ch), flags=interp, borderMode=cv2.BORDER_CONSTANT)
+            pos = (0, 0)
+        rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
         self.photo = ImageTk.PhotoImage(Image.fromarray(rgb))
         self.canvas.itemconfigure(self.img_item, image=self.photo)
-        self.canvas.coords(self.img_item, ox, oy)
+        self.canvas.coords(self.img_item, *pos)
         new_view = (s, ox, oy, w, h)
         if new_view != self.view:
             self.view = new_view
             self._redraw_draft()
+        self._zoom_label()
         self.canvas.tag_raise("draft")
+        self.canvas.tag_raise("loupe")
+
+    # ------------------------------------------------------------------ 확대(돋보기)
+    def _rerender(self):
+        if self._last_shown is not None:
+            self._show_frame(self._last_shown)
+        self._update_loupe()
+
+    def _zoom_label(self):
+        c = self.canvas
+        c.delete("zoomlbl")
+        if self.zoom > 1.0:
+            text = f"🔍 {self.zoom:.1f}배   오른쪽 버튼 끌기: 이동 · 0 키: 원래 크기"
+            if self.mode in ("learn", "pick"):
+                text += "   (학습용 원본 화면: 글자·박스 숨김)"
+            c.create_text(11, 11, anchor="nw", text=text, fill="black", font=("", 11, "bold"), tags="zoomlbl")
+            c.create_text(10, 10, anchor="nw", text=text, fill="#ffd84d", font=("", 11, "bold"), tags="zoomlbl")
+
+    def zoom_at(self, x, y, zoom):
+        """캔버스 (x, y) 아래의 영상 지점을 그 자리에 둔 채 배율을 바꾼다."""
+        if not self.view or self._last_shown is None:
+            return
+        zoom = min(MAX_ZOOM, max(1.0, zoom))
+        if abs(zoom - self.zoom) < 1e-6:
+            return
+        s, ox, oy, w, h = self.view
+        fx = min(max((x - ox) / s, 0.0), float(w))
+        fy = min(max((y - oy) / s, 0.0), float(h))
+        self.zoom = zoom
+        if zoom <= 1.0:
+            self.zoom_c = (0.5, 0.5)
+        else:
+            cw = max(1, self.canvas.winfo_width())
+            ch = max(1, self.canvas.winfo_height())
+            s2 = min(cw / w, ch / h) * zoom
+            vw, vh = min(w, cw / s2), min(h, ch / s2)
+            padx = (cw - w * s2) / 2 if w * s2 < cw else 0.0
+            pady = (ch - h * s2) / 2 if h * s2 < ch else 0.0
+            x0 = (padx - (x - fx * s2)) / s2
+            y0 = (pady - (y - fy * s2)) / s2
+            self.zoom_c = ((x0 + vw / 2) / w, (y0 + vh / 2) / h)
+        self._rerender()
+
+    def reset_zoom(self):
+        if self.zoom != 1.0:
+            self.zoom = 1.0
+            self.zoom_c = (0.5, 0.5)
+            self._rerender()
+
+    def on_wheel(self, e):
+        up = getattr(e, "delta", 0) > 0 or getattr(e, "num", 0) == 4
+        self.zoom_at(e.x, e.y, self.zoom * (1.25 if up else 0.8))
+
+    def on_pan_start(self, e):
+        self._pan = {"x": e.x, "y": e.y, "c": self.zoom_c, "moved": False}
+
+    def on_pan_move(self, e):
+        pan = self._pan
+        if not pan or self.zoom <= 1.0 or not self.view:
+            return
+        dx, dy = e.x - pan["x"], e.y - pan["y"]
+        if not pan["moved"] and abs(dx) + abs(dy) < 4:
+            return
+        pan["moved"] = True
+        s, _ox, _oy, w, h = self.view
+        self.zoom_c = (pan["c"][0] - dx / s / w, pan["c"][1] - dy / s / h)
+        self.canvas.configure(cursor="fleur")
+        self._rerender()
+
+    def on_pan_end(self, e):
+        pan, self._pan = self._pan, None
+        self.canvas.configure(cursor="tcross" if self.mode in ("pick", "learn") else "crosshair")
+        if pan and not pan["moved"] and getattr(e, "num", 3) != 2:
+            self.on_right(e)  # 끌지 않은 오른쪽 클릭 = ROI 메뉴
+
+    def _loupe_trailing(self):
+        self._loupe_pending = False
+        self._loupe_t = time.time()
+        self._update_loupe()
+
+    def _hide_loupe(self):
+        self.canvas.delete("loupe")
+
+    def _update_loupe(self):
+        """그리기 중 커서 옆에 영상 6배 돋보기 창(가운데 십자선, 그리는 박스 표시)."""
+        if (self.mode not in LOUPE_MODES or self._last_shown is None or not self.view
+                or not self.mouse or self._pan):
+            self._hide_loupe()
+            return
+        s, ox, oy, w, h = self.view
+        x, y = self.mouse
+        fx, fy = (x - ox) / s, (y - oy) / s
+        if s >= LOUPE_HIDE_SCALE or not (-2 <= fx <= w + 2 and -2 <= fy <= h + 2):
+            self._hide_loupe()  # 이미 충분히 확대했거나 영상 밖
+            return
+        mag, size = LOUPE_MAG, LOUPE_PX
+        r = size / mag / 2.0
+        m = np.float32([[mag, 0, -(fx - r) * mag + 0.5 * mag - 0.5], [0, mag, -(fy - r) * mag + 0.5 * mag - 0.5]])
+        src = self._last_shown
+        if self.mode in ("learn", "pick", "rect") and self._clean_like(src) is not None:
+            src = self._clean_like(src)  # 불빛을 가리는 글자·박스 없이
+        img = cv2.warpAffine(src, m, (size, size), flags=cv2.INTER_NEAREST,
+                             borderMode=cv2.BORDER_CONSTANT, borderValue=(40, 40, 40))
+        c0 = size // 2
+        for a, b in (((c0 - 14, c0), (c0 - 4, c0)), ((c0 + 4, c0), (c0 + 14, c0)),
+                     ((c0, c0 - 14), (c0, c0 - 4)), ((c0, c0 + 4), (c0, c0 + 14))):
+            cv2.line(img, a, b, (255, 255, 255), 3)
+            cv2.line(img, a, b, (0, 0, 0), 1)
+        if self.draft and self.mode in TWO_POINT:
+            p1 = self.draft[0]
+            ax, ay = (p1[0] * w - (fx - r)) * mag, (p1[1] * h - (fy - r)) * mag
+            cv2.rectangle(img, (int(ax), int(ay)), (c0, c0), (255, 220, 60), 2)  # 그리는 박스(하늘색)
+        elif self.mode == "calib":
+            for p in self.draft:
+                px, py = (p[0] * w - (fx - r)) * mag, (p[1] * h - (fy - r)) * mag
+                cv2.circle(img, (int(px), int(py)), 5, (60, 220, 60), -1)
+        cv2.rectangle(img, (0, 0), (size - 1, size - 1), (77, 216, 255), 2)
+        self._loupe_photo = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB)))
+        cw = max(1, self.canvas.winfo_width())
+        lx = x + 28 if x + 28 + size <= cw else x - 28 - size
+        ly = y - 28 - size if y - 28 - size >= 0 else y + 28
+        c = self.canvas
+        c.delete("loupe")
+        c.create_image(lx, ly, anchor="nw", image=self._loupe_photo, tags="loupe")
+        c.create_text(lx + 6, ly + size - 6, anchor="sw", text=f"돋보기 ×{mag}", fill="#ffd84d",
+                      font=("", 9, "bold"), tags="loupe")
+        c.tag_raise("loupe")
 
     def _update_status(self):
         m = self.monitor
