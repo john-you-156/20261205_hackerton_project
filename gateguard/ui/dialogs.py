@@ -7,6 +7,7 @@ from tkinter import colorchooser, filedialog, messagebox, ttk
 from ..capture import probe_devices
 from ..colorutil import DEFAULT_RED_HSV, hsv_to_bgr, hsv_to_hex, rgb_to_hsv
 from ..detector import entry_arrow
+from .entry_preview import EntryPreview
 from ..paths import resource
 
 RESOLUTIONS = ["640x480", "1280x720", "1920x1080"]
@@ -544,8 +545,14 @@ class EntryDialog(_Modal):
         for value, label in ENTRY_DIR_CHOICES:
             ttk.Radiobutton(box, text=label, value=value, variable=self.v["dir"],
                             command=self._preview).pack(anchor="w")
-        self.cv = tk.Canvas(f, width=200, height=120, bg="#2b2b2b", highlightthickness=0)
-        self.cv.grid(row=r, column=2, sticky="ne", padx=(12, 0))
+        side = ttk.Frame(f)
+        side.grid(row=0, column=3, rowspan=12, sticky="n", padx=(16, 0))
+        ttk.Label(side, text="▶ 지금 설정으로 이렇게 됩니다 (예시)", font=("", 10, "bold")).pack(anchor="w")
+        self.cv = EntryPreview(side)
+        self.cv.pack(pady=(4, 0))
+        ttk.Label(side, foreground="#555", justify="left", text=(
+            "파란 동그라미 = 화살표 방향, 회색 = 반대 방향\n"
+            "아래 막대 = 첫 사람이 지나간 뒤 흐른 시간")).pack(anchor="w")
         r += 1
         ttk.Separator(f).grid(row=r, column=0, columnspan=3, sticky="ew", pady=8)
         r += 1
@@ -572,27 +579,19 @@ class EntryDialog(_Modal):
             "   유모차·큰 짐 때문에 오경보가 나면 끄세요.")).grid(row=r, column=0, columnspan=3, sticky="w")
         r += 1
         btns = ttk.Frame(f)
-        btns.grid(row=r, column=0, columnspan=3, sticky="e", pady=(12, 0))
+        btns.grid(row=r, column=0, columnspan=4, sticky="e", pady=(12, 0))
         ttk.Button(btns, text="저장", command=self.ok).pack(side="right", padx=4)
         ttk.Button(btns, text="취소" if not new else "기본값으로 두기", command=self.cancel).pack(side="right")
+        for key in ("people", "window", "dir"):  # 값을 바꾸면 예시도 바로 바뀜
+            if hasattr(self.v[key], "trace_add"):
+                self.v[key].trace_add("write", lambda *_a: self._preview())
         self._preview()
 
     def _preview(self):
-        c = self.cv
-        c.delete("all")
-        c.create_rectangle(30, 20, 170, 100, outline="#ff9b3d", width=2)
         d, both = entry_from_choice(self.v["dir"].get())
-        if d in ("right", "left"):
-            c.create_line(100, 24, 100, 96, fill="#ff9b3d", dash=(4, 3))
-            a, b = ((60, 60), (140, 60)) if d == "right" else ((140, 60), (60, 60))
-            ent = (12, 60) if d == "right" else (188, 60)
-        else:
-            c.create_line(34, 60, 166, 60, fill="#ff9b3d", dash=(4, 3))
-            a, b = ((100, 32), (100, 88)) if d == "down" else ((100, 88), (100, 32))
-            ent = (100, 10) if d == "down" else (100, 112)
-        c.create_line(*a, *b, fill="#ff9b3d", width=4, arrow="both" if both else "last", arrowshape=(12, 14, 5))
-        if not both:
-            c.create_text(*ent, text="입구", fill="#dddddd", font=("", 8))
+        n = max(2, min(10, self._num("people", int, 2)))
+        window = max(0.3, min(10.0, self._num("window", float, 1.3)))
+        self.cv.set_params(d, both, n, window)
 
     def _num(self, key, cast, default):
         try:

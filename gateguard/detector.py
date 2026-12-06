@@ -161,6 +161,8 @@ class ColorRule:
                                    else default_hold))
         self.blink_count = max(2, int(zone.get("blink_count", 3)))
         self.blink_window = max(0.5, float(zone.get("blink_window", 4.0)))
+        # 한 번 켜짐/꺼짐의 최대 길이(이보다 길면 깜빡임 아님). 구간 학습이 경광등에 맞춰 정해 줌
+        self.max_phase = max(0.3, float(zone.get("blink_phase_max", self.MAX_PHASE)))
         self.ignore_initial = bool(color_cfg.get("ignore_initial", True))
         self.cooldown = float(params["cooldown_sec"])
         learn_cfg = zone.get("learn") or {}
@@ -246,7 +248,7 @@ class ColorRule:
             if self.last_rise is not None and self.last_fall is not None:
                 on_dur = self.last_fall - self.last_rise
                 off_dur = t - self.last_fall
-                valid = (self.MIN_PHASE <= on_dur <= self.MAX_PHASE) and (self.MIN_PHASE <= off_dur <= self.MAX_PHASE)
+                valid = (self.MIN_PHASE <= on_dur <= self.max_phase) and (self.MIN_PHASE <= off_dur <= self.max_phase)
             if not valid:
                 self.blink_rises.clear()
             self.blink_rises.append(t)
@@ -258,9 +260,9 @@ class ColorRule:
         if not lit and self.last_fall is not None and t - self.last_fall > self.STEADY_GLITCH:
             self.steady_start = None
         # 너무 오래 켜져 있거나 꺼져 있으면 깜빡임이 끝난 것
-        if lit and self.last_rise is not None and t - self.last_rise > self.MAX_PHASE:
+        if lit and self.last_rise is not None and t - self.last_rise > self.max_phase:
             self.blink_rises.clear()
-        if not lit and self.last_fall is not None and t - self.last_fall > self.MAX_PHASE:
+        if not lit and self.last_fall is not None and t - self.last_fall > self.max_phase:
             self.blink_rises.clear()
         while self.blink_rises and t - self.blink_rises[0] > self.blink_window:
             self.blink_rises.popleft()
@@ -277,7 +279,7 @@ class ColorRule:
     def update(self, work, t):
         lit = self.measure(work)
         self._track(lit, t)
-        gap = self.MAX_PHASE + 0.2 if self.light_mode == "blink" else self.BLINK_GAP
+        gap = self.max_phase + 0.2 if self.light_mode == "blink" else self.BLINK_GAP
         if lit:
             self.off_since = None
             if self.start is None:

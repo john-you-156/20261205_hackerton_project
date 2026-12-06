@@ -12,6 +12,8 @@
   5) 연속 입장 박스 : 2번 통로 → 두 사람(0.75초 간격), 1번 통로 ← 두 사람(0.7초 간격)
                       → 한 방향 박스는 자기 방향만, 양방향 박스는 양쪽 모두 경보 /
                       반대 방향 박스·0.5초 기준 박스·1번 통로 → (11초 간격) 경보 없음, 방향별 인원 수도 확인
+  6) 구간 점멸 학습 : 17.5~20.5초 구간만 보고 1번 경광등을 찾아 박스·점멸 조건·켜짐/정상 학습을 자동으로 만든 뒤
+                      영상 전체를 돌려 1번 경광등 경보 1번(2번 경광등은 박스 없음 → 경보 없음)
 """
 import os
 import queue
@@ -200,6 +202,28 @@ def run_selftest(video=None, keep=False):
     ]
     passes.append(("5) 연속 입장 박스 (한 방향·양방향)", cfg5, ["entry", "entry", "entry"],
                    {1: (3, 0), 2: (0, 3), 3: (3, 0), 4: (2, 2), 5: (2, 2), 6: (3, 0)}))
+
+    print("\n[구간 점멸 학습 준비]")
+    from . import segment_learn as SL
+
+    def ident(f):
+        return f
+
+    lamps = SL.analyze(video, 17.5, 20.5, ident, (demo.W, demo.H))
+    lamp = lamps[0]
+    on = SL.read_frame(video, lamp["on_frame"], ident)
+    off = SL.read_frame(video, lamp["off_frame"], ident)
+    zone = {"id": 1, "name": "구간학습 경광등", "mode": "color",
+            "points": SL.box_points(lamp["bbox"], (demo.W, demo.H))}
+    settings, text = SL.blink_settings(lamp)
+    zone.update(settings)
+    upd, _saved, _sample = SL.learn_lamp(lamp, on, off, zone, (demo.W, demo.H))
+    zone.update(upd)
+    print(f"  찾은 불빛 {lamp['bbox']}, {text.splitlines()[-1].strip()}")
+    cfg6 = base_cfg("config_segment.json")
+    demo.apply_preset(cfg6)
+    cfg6["zones"] = [zone]
+    passes.append(("6) 구간 점멸 학습 (자동 박스·조건·학습)", cfg6, ["color"]))
 
     result = 0
     for title, cfg, expected, *extra in passes:

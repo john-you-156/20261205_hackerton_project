@@ -1,7 +1,7 @@
 """영상 파일 재생 막대 (영상 소스가 파일일 때만 보임).
 
-⏮ 처음 · ◀ 5초 · ⏸/▶ · 5초 ▶ · 속도 · [타임라인: 클릭·드래그로 이동, A-B 구간 표시] · 시간
-반복: 전체 반복 / 구간 반복 / 반복 없음 · A 지점 · B 지점 · 구간 해제
+⏮ 처음 · ◀ 5초 · ⏸/▶ · 5초 ▶ · 속도 · [타임라인: 클릭·드래그로 이동, 오른쪽 버튼 끌기로 구간 선택] · 시간
+반복: 전체 반복 / 구간 반복 / 반복 없음 · A 지점 · B 지점 · 구간 해제 · ◎ 구간으로 점멸 학습
 """
 import tkinter as tk
 
@@ -17,9 +17,17 @@ def fmt(sec):
     return f"{sec // 60:02d}:{sec % 60:02d}"
 
 
+def fmt1(sec):
+    """구간 표시용(0.1초까지)."""
+    sec = max(0.0, float(sec))
+    return f"{int(sec // 60):02d}:{sec % 60:04.1f}"
+
+
 class PlaybackBar(tk.Frame):
-    def __init__(self, master, get_source, on_log=None, before=None):
+    def __init__(self, master, get_source, on_log=None, before=None, on_learn=None):
         super().__init__(master, bg=BG)
+        self.on_learn = on_learn
+        self._sel = None  # 오른쪽 버튼으로 끄는 중인 구간 (시작초, 끝초)
         self.get_source = get_source
         self.before = before
         self.on_log = on_log or (lambda msg: None)
@@ -52,12 +60,20 @@ class PlaybackBar(tk.Frame):
         self.btn_a = b(right, "A 지점", self.set_a)
         self.btn_b = b(right, "B 지점", self.set_b)
         b(right, "구간 해제", self.clear_ab)
+        if on_learn is not None:
+            tk.Frame(right, width=10, bg=BG).pack(side="left")
+            b(right, "◎ 구간으로 점멸 학습", lambda: self.on_learn(None), fg="#9fe0ff")
 
         self.timeline = tk.Canvas(self, height=22, bg="#20242e", highlightthickness=0, cursor="hand2")
         self.timeline.pack(fill="x", padx=8, pady=(4, 6))
         self.timeline.bind("<Button-1>", self._on_press)
         self.timeline.bind("<B1-Motion>", self._on_drag)
         self.timeline.bind("<ButtonRelease-1>", self._on_release)
+        # 오른쪽 버튼(또는 휠 버튼)으로 끌기 = 구간(A~B) 선택 — 경광등이 깜빡이는 부분을 고를 때
+        for btn in ("2", "3"):
+            self.timeline.bind(f"<Button-{btn}>", self._sel_start)
+            self.timeline.bind(f"<B{btn}-Motion>", self._sel_drag)
+            self.timeline.bind(f"<ButtonRelease-{btn}>", self._sel_end)
 
     # ------------------------------------------------------------------ 조작
     def _src(self):
@@ -144,6 +160,32 @@ class PlaybackBar(tk.Frame):
         self._dragging = False
         self._seek_abs(self._x_to_sec(e.x))
 
+    def _sel_start(self, e):
+        if self._src():
+            sec = self._x_to_sec(e.x)
+            self._sel = (sec, sec)
+            self.refresh()
+
+    def _sel_drag(self, e):
+        if self._sel is not None:
+            self._sel = (self._sel[0], self._x_to_sec(e.x))
+            self.refresh()
+
+    def _sel_end(self, e):
+        sel, self._sel = self._sel, None
+        src = self._src()
+        if sel is None or src is None:
+            return
+        a, b = sorted((sel[0], self._x_to_sec(e.x)))
+        if b - a >= 0.3:
+            src.set_ab(a, b)
+            src.set_loop_mode("ab")
+            src.seek(a)
+            self.on_log(f"구간 선택: {fmt1(a)} ~ {fmt1(b)} ({b - a:.1f}초) — 구간 반복 재생."
+                        + (" '◎ 구간으로 점멸 학습'으로 경광등 조건을 자동으로 맞출 수 있습니다."
+                           if self.on_learn else ""))
+        self.refresh()
+
     # ------------------------------------------------------------------ 표시
     def refresh(self):
         src = self._src()
@@ -167,8 +209,8 @@ class PlaybackBar(tk.Frame):
         for mode, btn in self.loop_btns.items():
             btn.configure(**(ON if src.loop_mode == mode else OFF))
         a, b = src.ab
-        self.btn_a.configure(text=f"A {fmt(a)}" if a is not None else "A 지점")
-        self.btn_b.configure(text=f"B {fmt(b)}" if b is not None else "B 지점")
+        self.btn_a.configure(text=f"A {fmt1(a)}" if a is not None else "A 지점")
+        self.btn_b.configure(text=f"B {fmt1(b)}" if b is not None else "B 지점")
         self._draw(src)
 
     def _draw(self, src):
@@ -182,6 +224,9 @@ class PlaybackBar(tk.Frame):
         if a is not None and b is not None:
             color = "#8a6d00" if src.loop_mode == "ab" else "#4a4430"
             tl.create_rectangle(w * a / dur, 4, w * b / dur, h - 4, fill=color, outline="")
+        if self._sel is not None:  # 끄는 중인 구간
+            s0, s1 = sorted(self._sel)
+            tl.create_rectangle(w * s0 / dur, 2, w * s1 / dur, h - 2, fill="#2f6f9f", outline="#9fe0ff")
         for mark, text in ((a, "A"), (b, "B")):
             if mark is not None:
                 x = w * mark / dur

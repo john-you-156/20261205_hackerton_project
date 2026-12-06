@@ -15,7 +15,7 @@ from PIL import Image, ImageTk
 from .. import APP_TITLE, __version__, demo
 from .. import geometry as geo
 from ..capture import MODE_LABELS
-from .. import learn, updates
+from .. import learn, segment_learn, updates
 from ..colorutil import DEFAULT_RED_HSV, hsv_to_hex
 from ..config import Config
 from ..paths import base_dir, data_dir
@@ -109,6 +109,7 @@ class GateGuardApp:
         self._upd_asked = None
         self._upd_checking = False
         self._upd_status = None
+        self._seg_busy = False
         self._upd_notice = None
         self.frozen = False
         self.frozen_clean = None
@@ -183,7 +184,8 @@ class GateGuardApp:
         self.canvas = tk.Canvas(left, bg="black", highlightthickness=0, cursor="crosshair")
         self.canvas.pack(fill="both", expand=True)
         self.img_item = self.canvas.create_image(0, 0, anchor="nw")
-        self.playbar = PlaybackBar(left, lambda: self.monitor.source, on_log=self.log, before=self.canvas)
+        self.playbar = PlaybackBar(left, lambda: self.monitor.source, on_log=self.log, before=self.canvas,
+                                   on_learn=self.learn_segment)
         self.placeholder = self.canvas.create_text(
             20, 20, anchor="nw", fill="#9aa3b5", font=("", 14),
             text="영상 소스를 연결하세요  (상단 '영상 소스' 버튼)")
@@ -743,6 +745,143 @@ class GateGuardApp:
         if not off_name:
             self.log("팁: 경고등이 꺼진 평소 화면에서 '정상 상태 학습'도 해 두면 오경보가 줄어듭니다.")
 
+    # ------------------------------------------------------------------ 영상 구간으로 점멸 자동 학습
+    def learn_segment(self, zone_id=None):
+        """재생 막대에서 고른 구간(A~B)을 분석해 깜빡이는 불빛의 점멸 조건·켜짐/정상 학습을 자동으로."""
+        src = self.monitor.source
+        if src is None or not getattr(src, "is_file", False):
+            messagebox.showinfo("구간으로 점멸 학습", "영상 파일 소스에서 쓸 수 있습니다.\n"
+                                "경광등이 깜빡이는 장면이 있는 영상 파일을 열어 주세요.", parent=self.root)
+            return
+        if not src._ab_valid():
+            messagebox.showinfo(
+                "구간으로 점멸 학습",
+                "먼저 아래 재생 막대에서 경광등이 깜빡이는 구간을 고르세요.\n\n"
+                "· 타임라인을 마우스 오른쪽 버튼으로 누른 채 끌기\n· 또는 'A 지점'·'B 지점' 버튼\n\n"
+                f"깜빡임이 3번 이상 들어가게, {segment_learn.MAX_SEG_SEC:.0f}초 이하로.", parent=self.root)
+            return
+        work_size = self.monitor.work_size()
+        if work_size is None or self._seg_busy:
+            return
+        zone = None
+        roi = None
+        if zone_id is not None:
+            zone = next((z for z in self.config["zones"] if z["id"] == zone_id), None)
+            if zone is None or zone.get("mode", "color") != "color":
+                return
+            x1, y1, x2, y2 = self._zone_px_rect(zone, *work_size)
+            mx, my = max(6, (x2 - x1) // 2), max(6, (y2 - y1) // 2)  # 박스보다 조금 넓게 봄
+            roi = (max(0, x1 - mx), max(0, y1 - my), min(work_size[0], x2 + mx), min(work_size[1], y2 + my))
+        a, b = src.ab
+        path = str(src.cfg.get("file", ""))
+        to_work = self.monitor._make_work
+        self._seg_busy = True
+        where = zone["name"] if zone else "화면 전체"
+        self.log(f"구간 분석 시작: {a:.1f}~{b:.1f}초, {where}")
+        self.show_notice(f"구간 분석 중… ({a:.1f}~{b:.1f}초, {where})  잠시만 기다리세요", sec=120)
+
+        def progress(p):
+            self.root.after(0, lambda: self.notice.configure(
+                text=f"구간 분석 중… {p * 100:.0f}%  ({a:.1f}~{b:.1f}초, {where})"))
+
+        def work():
+            results, err = None, None
+            try:
+                lamps = segment_learn.analyze(path, a, b, to_work, work_size, roi=roi, progress=progress)
+                results = []
+                for lamp in lamps:
+                    on = segment_learn.read_frame(path, lamp["on_frame"], to_work)
+                    off = (segment_learn.read_frame(path, lamp["off_frame"], to_work)
+                           if lamp["off_frame"] is not None else None)
+                    if on is not None:
+                        results.append((lamp, on, off))
+            except segment_learn.SegmentError as exc:
+                err = str(exc)
+            except Exception as exc:  # noqa: BLE001 - 분석 실패는 안내만
+                err = f"분석 중 오류: {exc!r}"
+            self.root.after(0, lambda: self._segment_done(zone_id, a, b, results, err, work_size))
+
+        threading.Thread(target=work, name="segment-learn", daemon=True).start()
+
+    def _segment_done(self, zone_id, a, b, results, err, work_size):
+        self._seg_busy = False
+        self.notice.place_forget()
+        if err or not results:
+            messagebox.showinfo("구간으로 점멸 학습", err or "깜빡이는 불빛을 찾지 못했습니다.", parent=self.root)
+            self.log(f"구간 분석: {(err or '불빛 없음').splitlines()[0]}")
+            return
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        plans, saved_all, notes = [], [], []
+        next_id = self.config.next_id("zones")
+        color_zones = [z for z in self.config["zones"] if z.get("mode", "color") == "color"]
+        for i, (lamp, on, off) in enumerate(results):
+            bx, by, bw, bh = lamp["bbox"]
+            cx, cy = (bx + bw / 2) / work_size[0], (by + bh / 2) / work_size[1]
+            target = None
+            if zone_id is not None:
+                target = next((z for z in color_zones if z["id"] == zone_id), None)
+            else:
+                for z in color_zones:
+                    if cv2.pointPolygonTest(np.array(z["points"], np.float32), (float(cx), float(cy)), False) >= 0:
+                        target = z
+                        break
+            created = target is None
+            if created:
+                target = {"id": next_id, "name": f"빨간불 {next_id}", "mode": "color",
+                          "points": segment_learn.box_points(lamp["bbox"], work_size)}
+                next_id += 1
+            target = dict(target)
+            settings, text = segment_learn.blink_settings(lamp)
+            target.update(settings)
+            try:
+                upd, saved, sample = segment_learn.learn_lamp(lamp, on, off, target, work_size, stamp=f"{stamp}_{i}")
+            except segment_learn.SegmentError as exc:
+                notes.append(f"■ {target['name']}: {exc}")
+                continue
+            saved_all += saved
+            target.update(upd)
+            ver = segment_learn.verify(target, lamp, on, off, self.config["color"], self.config["detect"])
+            plans.append((target, created, text, sample, ver))
+            if zone_id is not None:
+                break  # 박스를 지정했으면 가장 뚜렷한 불빛 하나만
+        if not plans:
+            messagebox.showinfo("구간으로 점멸 학습", "\n".join(notes) or "학습하지 못했습니다.", parent=self.root)
+            return
+        lines = [f"분석 구간: {a:.1f}~{b:.1f}초 ({b - a:.1f}초)", ""]
+        for target, created, text, sample, ver in plans:
+            lines.append(f"■ {target['name']}" + ("  (새 박스)" if created else "")
+                         + f" — 불빛 색: {learn.hue_name(sample['color']['hsv'])}")
+            lines += ["   " + t for t in text.splitlines()]
+            fired = (f"경보 남 ✓ (구간 {ver['fired_at'] - a:.1f}초 지점)" if ver["fired_at"] is not None
+                     else "경보 안 남 ✗ (구간을 더 길게 골라 보세요)")
+            lit_on = "켜짐 ✓" if ver["lit_on"] else "못 알아봄 ✗"
+            lit_off = "꺼짐 ✓" if not ver["lit_off"] else "켜짐으로 봄 ✗"
+            lines.append(f"   확인: 켜진 장면 {lit_on} · 꺼진 장면 {lit_off} · 이 구간을 다시 돌리면 {fired}")
+            lines.append("")
+        lines += notes
+        lines.append("이대로 적용할까요? (켜짐 학습 1장 + 정상 상태 학습 + 감시 조건)")
+        if not messagebox.askyesno("구간으로 점멸 학습 — 결과", "\n".join(lines), parent=self.root):
+            for path in saved_all:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+            self.log("구간 학습 취소")
+            return
+        zones = [dict(z) for z in self.config["zones"]]
+        for target, created, _text, _sample, _ver in plans:
+            if created:
+                zones.append(target)
+            else:
+                zones = [target if z["id"] == target["id"] else z for z in zones]
+        self.config["zones"] = zones
+        self.config.save()
+        self.monitor.rois_changed()
+        self._refresh_swatch()
+        for target, created, text, _sample, _ver in plans:
+            new = " (새 박스)" if created else ""
+            self.log(f"구간 학습 적용: {target['name']}{new} — {text.splitlines()[-1].strip('→ ')}")
+
     def learn_off(self, zone_id=None):
         """정상(꺼짐) 상태 학습: 지금 화면을 박스별 평소 모습으로 저장."""
         clean = self._current_clean()
@@ -891,6 +1030,7 @@ class GateGuardApp:
             lc = item.get("learn") or {}
             menu.add_command(label=f"켜짐 학습 (불빛 드래그)…   현재 {len(lc.get('on') or [])}개",
                              command=lambda: self.start_learn(rid))
+            menu.add_command(label="영상 구간(A~B)으로 점멸 자동 학습…", command=lambda: self.learn_segment(rid))
             menu.add_command(label="정상(꺼짐) 상태 학습" + ("  ✓" if lc.get("off") else ""),
                              command=lambda: self.learn_off(rid))
             if lc:
