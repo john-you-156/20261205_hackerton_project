@@ -92,12 +92,15 @@ class GateGuardApp:
         self._upd_info = None
         self._upd_asked = None
         self._upd_checking = False
+        self._upd_status = None
+        self._upd_notice = None
         self.frozen = False
         self.frozen_clean = None
         self.shown_clean = None  # 지금 화면에 보이는 장면(ROI 그리기 전)
         self.learn_target = None  # None = 드래그 위치의 박스(없으면 새로 만듦), 숫자 = 그 박스
 
         ver = build_version()
+        self._is_build = bool(ver)  # L540 에서 빌드한 EXE (소스 실행이면 업데이트 상태 줄을 안 보임)
         root.title(f"{APP_TITLE}  v{__version__}" + (f"   [빌드 {ver}]" if ver else ""))
         root.geometry("1280x760")
         root.minsize(980, 600)
@@ -167,6 +170,9 @@ class GateGuardApp:
             20, 20, anchor="nw", fill="#9aa3b5", font=("", 14),
             text="영상 소스를 연결하세요  (상단 '영상 소스' 버튼)")
         self.banner = tk.Label(left, text="", bg="#d11f1f", fg="white", font=("", 18, "bold"), pady=8)
+        self.notice = tk.Label(left, text="", bg="#3d3b8e", fg="white", font=("", 12, "bold"), padx=12, pady=6,
+                               cursor="hand2")
+        self.notice.bind("<Button-1>", lambda _e: self.notice.place_forget())
         c = self.canvas
         c.bind("<Button-1>", self.on_press)
         c.bind("<B1-Motion>", self.on_drag)
@@ -1047,6 +1053,8 @@ class GateGuardApp:
             self._logic_status(),
             self._phone_status(n),
         ]
+        if self._is_build:
+            lines.append(updates.l540_health(self._upd_status))
         self.lbl_status.configure(text="\n".join(lines))
         if self.lbl_counts is not None:
             rows = []
@@ -1136,7 +1144,7 @@ class GateGuardApp:
 
     # ------------------------------------------------------------------ 새 버전 자동 확인
     def _check_update(self):
-        """3분마다 새 버전 ZIP 이 있는지 조용히 확인 (파일 탐색은 별도 스레드)."""
+        """30초마다 새 버전 ZIP 과 L540 빌드 상태를 조용히 확인 (파일 탐색은 별도 스레드)."""
         if not self._upd_checking:
             self._upd_checking = True
 
@@ -1145,16 +1153,46 @@ class GateGuardApp:
                     info = updates.find_update(self._upd_cache)
                 except Exception:  # noqa: BLE001 - 확인 실패는 무시하고 다음에 다시
                     info = None
-                self.root.after(0, lambda: self._on_update_check(info))
+                try:
+                    status = updates.read_status()
+                except Exception:  # noqa: BLE001
+                    status = None
+                self.root.after(0, lambda: self._on_update_check(info, status))
 
             threading.Thread(target=work, name="update-check", daemon=True).start()
-        self.root.after(180000, self._check_update)
+        self.root.after(updates.CHECK_SEC * 1000, self._check_update)
 
-    def _on_update_check(self, info):
+    def show_notice(self, text, sec=20):
+        """영상 아래쪽에 잠깐 뜨는 안내(경보 배너와 구분되는 남색, 클릭하면 닫힘)."""
+        self.notice.configure(text=text + "   ✕")
+        self.notice.place(relx=0.5, rely=1.0, y=-8, anchor="s")
+        self._notice_until = time.time() + sec
+        self.root.after(int(sec * 1000) + 100, self._hide_notice)
+
+    def _hide_notice(self):
+        if time.time() >= getattr(self, "_notice_until", 0):
+            self.notice.place_forget()
+
+    def _on_update_check(self, info, status=None):
         self._upd_checking = False
         self._upd_info = info
+        self._upd_status = status
         if info is None:
-            self.btn_update.configure(text="⟳ 업데이트", bg=BTN["bg"])
+            kind, text = updates.describe_status(status)
+            if kind == "building":
+                self.btn_update.configure(text="⟳ 새 버전 준비 중…", bg="#3d3b8e")
+            elif kind == "ready":
+                self.btn_update.configure(text="⟳ 새 버전 받는 중…", bg="#3d3b8e")
+            else:
+                self.btn_update.configure(text="⟳ 업데이트", bg=BTN["bg"])
+            key = (kind, (status or {}).get("commit"), (status or {}).get("started"))
+            if kind and key != self._upd_notice:
+                self._upd_notice = key
+                self.log(text)
+                if kind == "building":
+                    self.show_notice(f"새 버전 준비 중 — {text.split(': ', 1)[-1]}. 도착하면 바로 알려 드립니다.")
+                elif kind == "failed":
+                    self.show_notice(text, sec=30)
             return
         self.btn_update.configure(text="⟳ 새 버전 업데이트", bg="#b35c00")
         if self._upd_asked == info["version"]:

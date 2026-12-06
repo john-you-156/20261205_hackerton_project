@@ -36,25 +36,39 @@ if not exist ".venv\Scripts\python.exe" (
   )
 )
 set "VPY=.venv\Scripts\python.exe"
+rem "fast" (auto build): skip the self-test here (auto_build.py runs it alongside) and reuse the PyInstaller cache
+set "FAST="
+if /i "%~2"=="fast" set "FAST=1"
+set "CLEAN=--clean"
+if defined FAST set "CLEAN="
 
 echo.
+"%VPY%" tools\req_stamp.py check
+if not errorlevel 1 goto :packages_ok
 echo [2/4] Installing packages (first time takes a few minutes) ...
 "%VPY%" -m pip install --upgrade pip
 "%VPY%" -m pip install -r requirements.txt pyinstaller
 if errorlevel 1 (
   echo [ERROR] pip install failed. Check the internet connection.
-  pause
+  if /i not "%~1"=="nopause" pause
   exit /b 1
 )
+"%VPY%" tools\req_stamp.py write
+goto :packages_done
+:packages_ok
+echo [2/4] Packages unchanged - skipped
+:packages_done
 
 echo.
+if defined FAST goto :skip_selftest
 echo [3/4] Self-test with a synthetic gate video (no camera needed) ...
 "%VPY%" main.py --selftest
 if errorlevel 1 echo [WARN] Self-test reported a problem. See the messages above.
+:skip_selftest
 
 echo.
 echo [4/4] Building GateGuard.exe ...
-"%VPY%" -m PyInstaller --noconfirm --clean --windowed --name GateGuard ^
+"%VPY%" -m PyInstaller --noconfirm %CLEAN% --windowed --name GateGuard ^
   --add-data "assets;assets" --hidden-import PIL._tkinter_finder main.py
 if errorlevel 1 (
   echo [ERROR] Build failed.

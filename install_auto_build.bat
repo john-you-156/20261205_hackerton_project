@@ -1,6 +1,6 @@
 @echo off
 setlocal
-rem ===== L540 (one time): build automatically every 10 minutes when new code arrives =====
+rem ===== L540 (one time): watch for new code every 20 seconds and build right away =====
 cd /d "%~dp0"
 if not exist ".venv\Scripts\pythonw.exe" (
   echo Run build.bat or update_build.bat once first.

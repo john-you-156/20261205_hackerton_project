@@ -1,18 +1,24 @@
-"""새 버전 자동 확인 (Victus).
+"""새 버전 자동 확인 (Victus, 30초마다).
 
+L540 자동 빌드가 빌드를 시작하자마자 GateGuard_release/GateGuard_status.json 에 '빌드 중'을 적으므로
+ZIP 이 오기 전에 '새 버전 준비 중'을 먼저 알 수 있다.
 L540 자동 빌드가 구글 드라이브/OneDrive 의 GateGuard_release 폴더로 보낸 ZIP, 또는 카카오톡·메일로 받아
 다운로드 폴더 등에 둔 ZIP 중에서 지금 실행 중인 것보다 새 빌드가 있는지 찾는다.
 ZIP 안의 VERSION.txt(빌드 날짜·커밋)로 비교하고, 압축은 풀지 않는다.
 """
 import glob
+import json
 import os
 import string
 import sys
+import time
 import zipfile
 
 from .paths import base_dir
 
 RELEASE_DIR = "GateGuard_release"
+STATUS_NAME = "GateGuard_status.json"  # L540 자동 빌드가 쓰는 상태(빌드 중/완료/실패, 마지막 확인 시각)
+CHECK_SEC = 30                          # Victus 가 새 버전을 확인하는 주기
 
 
 def _exists_dir(path):
@@ -159,3 +165,60 @@ def find_update(cache=None):
             return None  # 가장 새 ZIP 이 지금 버전
         return {"path": path, "version": ver, "mtime": mtime}
     return None
+
+
+def read_status():
+    """L540 자동 빌드 상태(가장 최근 것). 없으면 None."""
+    best = None
+    for folder in sync_folders():
+        path = os.path.join(folder, STATUS_NAME)
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and (best is None or data.get("checked", 0) > best.get("checked", 0)):
+            best = data
+    return best
+
+
+def version_commit(ver):
+    """VERSION.txt 끝의 커밋(짧은 해시)."""
+    parts = (ver or "").split()
+    return parts[-1] if parts else ""
+
+
+def describe_status(status, now=None):
+    """상태 → (종류, 사람이 읽을 문장). 종류: building / failed / ready / None(지금 버전과 같거나 정보 없음)."""
+    if not status:
+        return None, ""
+    now = time.time() if now is None else now
+    commit = status.get("commit") or ""
+    cur = version_commit(current_version())
+    if not commit or (cur and commit.startswith(cur[:7])) or (cur and cur.startswith(commit[:7])):
+        return None, ""
+    state = status.get("state")
+    subject = status.get("subject") or ""
+    if state == "building":
+        started = float(status.get("started") or now)
+        if now - started > 3 * 3600:
+            return None, ""  # 오래된 기록(L540 이 중간에 꺼짐)
+        left = float(status.get("expected_sec") or 360) - (now - started)
+        eta = f"약 {max(1, round(left / 60))}분 후 도착" if left > 45 else "곧 도착"
+        return "building", f"L540 에서 새 버전 만드는 중: {subject} ({eta})"
+    if state == "failed":
+        return "failed", f"L540 새 버전 만들기 실패: {subject} — {status.get('reason', '')}"
+    if state == "ready":
+        return "ready", f"새 버전 완성, 구글 드라이브로 받는 중: {subject}"
+    return None, ""
+
+
+def l540_health(status, now=None):
+    """L540 자동 빌드가 살아 있는지 한 줄."""
+    if not status:
+        return "L540 자동 빌드: 정보 없음"
+    now = time.time() if now is None else now
+    ago = max(0.0, now - float(status.get("checked") or 0))
+    if ago > 15 * 60:
+        return f"L540 자동 빌드: 응답 없음 ({ago / 60:.0f}분 전 마지막 확인)"
+    return f"L540 자동 빌드: 정상 ({ago / 60:.0f}분 전 확인)"
