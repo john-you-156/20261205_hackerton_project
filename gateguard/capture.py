@@ -72,6 +72,8 @@ class VideoSource:
     """
 
     SPEEDS = (0.5, 1.0, 2.0)
+    MAX_OUT_FPS = 30   # 영상 파일은 초당 이만큼만 화면·판정으로 넘김(60fps 파일이면 1장 건너 1장)
+    HW_NAMES = {0: "", 1: "하드웨어", 2: "하드웨어(D3D11)", 3: "하드웨어(VAAPI)", 4: "하드웨어(Intel)"}
 
     def __init__(self, src_cfg):
         self.cfg = dict(src_cfg)
@@ -99,6 +101,8 @@ class VideoSource:
         self.loop_mode = "all" if self.cfg.get("loop", True) else "none"  # all / ab / none
         self.ab = [None, None]
         self._seek_req = None
+        self.hw = ""          # 하드웨어 디코딩 사용 중이면 그 이름
+        self.play_ratio = 1.0  # 실제 재생 속도 / 원래 속도 (무거운 영상이면 1 보다 작음)
 
     # ------------------------------------------------------------------ 파일 재생 조작
     @property
@@ -142,11 +146,34 @@ class VideoSource:
             return f"{label}: {os.path.basename(str(self.cfg.get('file', '')))}"
         return f"{label}: 장치 {self.cfg.get('device', 0)}"
 
+    def _open_file(self, target, hw=True):
+        """영상 파일 열기. 가능하면 그래픽 장치(GPU)로 디코딩, 안 되면 보통 방식."""
+        self.hw = ""
+        accel = getattr(cv2, "CAP_PROP_HW_ACCELERATION", None)
+        if hw and accel is not None and self.cfg.get("hw_decode", True):
+            try:
+                cap = cv2.VideoCapture(target, cv2.CAP_FFMPEG, [accel, cv2.VIDEO_ACCELERATION_ANY])
+            except (cv2.error, TypeError):
+                cap = None
+            if cap is not None and cap.isOpened():
+                ok = cap.grab()  # 첫 장이 읽히는지 확인 후 처음으로 되돌림
+                if ok:
+                    kind = int(cap.get(accel) or 0)
+                    self.hw = self.HW_NAMES.get(kind, "하드웨어") if kind else ""
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                    return cap
+            if cap is not None:
+                cap.release()
+        cap = cv2.VideoCapture(target)
+        return cap if cap.isOpened() else None
+
     def _open(self):
         if self.mode == "file":
             target = str(self.cfg.get("file", "")).strip()
             if not target:
                 return None
+            if self.is_file:
+                return self._open_file(target)
             cap = cv2.VideoCapture(target)
             return cap if cap.isOpened() else None
         if self.mode == "hdmi":
@@ -240,11 +267,55 @@ class VideoSource:
         self.cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
         self.pos_frame = idx
 
+    def _restart_clock(self, shown):
+        """지금 보이는 장면(shown 번째 프레임)부터 실제 시간에 맞춰 재생(이동·반복·속도 변경 때마다)."""
+        self._t0 = time.time()
+        self._f0 = shown
+        self._shown = shown
+        self._rate_used = self.file_fps * self.speed
+        self._rt, self._rf = self._t0, 0.0  # 실제 재생 속도 측정도 새로
+
+    def _wrap(self):
+        """끝에 도달: 반복 설정에 따라 처음/A 지점으로, 아니면 재생 끝."""
+        if self.loop_mode == "ab" and self._ab_valid():
+            self._seek_to_frame(self.ab[0] * self.file_fps)
+        elif self.loop_mode == "all":
+            self._seek_to_frame(0)
+        else:
+            self.ended = True
+            return False
+        self._restart_clock(self.pos_frame - 1)
+        return True
+
+    def _reopen_software(self):
+        """하드웨어 디코딩이 중간에 실패하면 보통 방식으로 다시 열어 같은 위치부터."""
+        pos = self.pos_frame
+        self.cap.release()
+        self.cap = self._open_file(str(self.cfg.get("file", "")).strip(), hw=False)
+        if self.cap is None:
+            return False
+        self._seek_to_frame(pos)
+        return True
+
     def _loop_file(self):
-        next_t = time.time()
+        """실제 시간에 맞춰 재생한다.
+
+        무거운 영상(고해상도·60fps)은 디코딩이 느려 예전에는 슬로 모션처럼 재생됐다.
+        이제는 '지금 보여야 할 프레임'을 시계로 계산해, 그 사이 프레임은 색 변환 없이 건너뛰고(grab)
+        보여 줄 프레임만 꺼낸다(retrieve). 판정·화면은 초당 MAX_OUT_FPS 장이면 충분하다.
+        """
         count = 0
         t_fps = time.time()
+        self._restart_clock(self.pos_frame - 1)
         while self._running:
+            if self.cap is None:  # 다시 열기에 실패한 경우
+                self.status = "영상 파일을 다시 여는 중"
+                time.sleep(1.0)
+                self.cap = self._open()
+                if self.cap is not None:
+                    self._seek_to_frame(self.pos_frame)
+                    self._restart_clock(self.pos_frame - 1)
+                continue
             if self._seek_req is not None:
                 sec, self._seek_req = self._seek_req, None
                 self._seek_to_frame(sec * self.file_fps)
@@ -253,45 +324,68 @@ class VideoSource:
                 if ok and frame is not None:
                     self._publish(frame)  # 일시정지 중에도 이동한 장면을 보여 줌
                     self.pos_frame += 1
-                next_t = time.time()
+                self._restart_clock(self.pos_frame - 1)
                 continue
             if self.paused or self.ended:
                 self.status = "재생 끝" if self.ended else "일시정지"
                 time.sleep(0.03)
-                next_t = time.time()
+                self._restart_clock(self.pos_frame - 1)
                 continue
             if self.loop_mode == "ab" and self._ab_valid() and self.position >= self.ab[1]:
                 self._seek_to_frame(self.ab[0] * self.file_fps)
-            skip = int(round(self.speed)) - 1 if self.speed > 1 else 0
-            for _ in range(skip):
-                if self.cap.grab():
-                    self.pos_frame += 1
-            ok, frame = self.cap.read()
+                self._restart_clock(self.pos_frame - 1)
+            rate = self.file_fps * self.speed
+            if rate != self._rate_used:  # 속도를 바꾸면 지금 장면부터 새 속도로
+                self._restart_clock(self._shown)
+            step = max(1, int(round(rate / self.MAX_OUT_FPS)))
+            now = time.time()
+            due = self._f0 + (now - self._t0) * rate  # 지금 보여야 할 프레임
+            if due < self._shown + step:
+                time.sleep(min(0.05, max(0.001, (self._shown + step - due) / rate)))
+                continue
+            advance = int(due) - self._shown
+            if advance > rate * 2:  # 2초 넘게 밀림 = 이 PC 로는 실시간이 안 됨 → 시계를 다시 맞춤
+                advance = step
+                self._t0, self._f0 = time.time(), self._shown
+            if self.loop_mode == "ab" and self._ab_valid():  # 구간 끝(B)을 넘어 건너뛰지 않게
+                advance = max(1, min(advance, int(self.ab[1] * self.file_fps) - self._shown))
+            ok = True
+            for _ in range(advance):
+                ok = self.cap.grab()
+                if not ok:
+                    break
+                self.pos_frame += 1
+            frame = None
+            if ok:
+                ok, frame = self.cap.retrieve()
             if not ok or frame is None:
-                if self.loop_mode == "ab" and self._ab_valid():
-                    self._seek_to_frame(self.ab[0] * self.file_fps)
-                elif self.loop_mode == "all":
-                    self._seek_to_frame(0)
-                else:
-                    self.ended = True
+                near_end = self.total_frames and self.pos_frame >= self.total_frames - 2
+                if self.hw and not near_end and self._reopen_software():
+                    self.status = "하드웨어 디코딩 실패 → 보통 방식으로 재생"
+                    self._restart_clock(self.pos_frame - 1)
+                    continue
+                if not self._wrap():
                     continue
                 ok, frame = self.cap.read()
                 if not ok or frame is None:
                     self.status = "영상을 읽을 수 없음"
                     time.sleep(0.2)
                     continue
-            self.pos_frame += 1
+                self.pos_frame += 1
+                self._restart_clock(self.pos_frame - 1)
+            else:
+                self._shown += advance
             now = self._publish(frame)
-            self.status = f"재생 중 {self.speed:g}x" if self.speed != 1 else "재생 중"
+            self._rf += advance
             count += 1
             if now - t_fps >= 1.0:
                 self.fps = count / (now - t_fps)
                 count = 0
                 t_fps = now
-            period = 1.0 / (self.file_fps * min(1.0, self.speed))
-            next_t += period
-            delay = next_t - time.time()
-            if delay > 0:
-                time.sleep(delay)
-            else:
-                next_t = time.time()
+            if now - self._rt >= 2.0:
+                self.play_ratio = self._rf / (now - self._rt) / rate if rate else 1.0
+                self._rt, self._rf = now, 0.0
+            state = f"재생 중 {self.speed:g}x" if self.speed != 1 else "재생 중"
+            if self.play_ratio < 0.9:
+                state += f" (영상이 무거워 {self.play_ratio:.1f}배 속도)"
+            self.status = state + (f" · {self.hw}" if self.hw else "")

@@ -32,6 +32,27 @@ def compute_warp(norm_pts, raw_w, raw_h, out_width):
     return matrix, (out_w, out_h)
 
 
+def halve(frame, n):
+    """정수배(1/2) 축소를 n 번 — OpenCV 빠른 경로라 고해상도에서 바로 줄이는 것보다 2배쯤 빠르다."""
+    for _ in range(n):
+        frame = cv2.resize(frame, (frame.shape[1] // 2, frame.shape[0] // 2), interpolation=cv2.INTER_AREA)
+    return frame
+
+
+def shrink(frame, size):
+    """고해상도 영상을 size(w, h)로 빠르게 축소: 1/2 씩 먼저 줄인 뒤 마지막에 INTER_AREA."""
+    w, h = size
+    fh, fw = frame.shape[:2]
+    n = 0
+    while (fw >> (n + 1)) >= w and (fh >> (n + 1)) >= h:
+        n += 1
+    frame = halve(frame, n)
+    if (frame.shape[1], frame.shape[0]) != (w, h):
+        interp = cv2.INTER_AREA if frame.shape[1] > w else cv2.INTER_LINEAR
+        frame = cv2.resize(frame, (w, h), interpolation=interp)
+    return frame
+
+
 def scaled_size(raw_w, raw_h, out_width):
     out_w = int(out_width) // 2 * 2
     out_h = max(2, int(round(raw_h * out_w / max(1, raw_w))) // 2 * 2)

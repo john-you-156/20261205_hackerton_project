@@ -261,7 +261,7 @@ class Monitor:
 
         if self.view_raw:
             out_w, out_h = geo.scaled_size(raw_w, raw_h, min(raw_w, int(self.cfg.get("work_width", 960))))
-            disp = cv2.resize(frame, (out_w, out_h), interpolation=cv2.INTER_AREA)
+            disp = geo.shrink(frame, (out_w, out_h))
             draw_calibration(disp, self.calib_preview)
             draw_status(disp, "화면 보정: CCTV 화면의 네 모서리를 차례로 클릭", False, self.fps)
             self._publish(disp, None)
@@ -271,7 +271,7 @@ class Monitor:
         if self._matrix is not None:
             work = cv2.warpPerspective(frame, self._matrix, (ww, wh), flags=cv2.INTER_LINEAR)
         elif (raw_w, raw_h) != (ww, wh):
-            work = cv2.resize(frame, (ww, wh), interpolation=cv2.INTER_AREA)
+            work = geo.shrink(frame, (ww, wh))  # 고해상도면 1/2 씩 먼저 줄여 빠르게
         else:
             work = frame.copy()
 

@@ -24,3 +24,6 @@ release_target.txt
 update_source.txt
 auto_build.log
 .auto_build.lock
+.auto_build_stats.json
+.auto_build_task_v2
+.auto_build_selftest.log
