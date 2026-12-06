@@ -507,3 +507,277 @@ class SettingsDialog(_Modal):
             n[key] = self.v[key].get().strip()
         self.result = c
         self.destroy()
+
+
+# ---------------------------------------------------------------------- ROI 감시 조건
+LIGHT_MODES = [("any", "점등·점멸 둘 다 (켜지기만 하면)"), ("steady", "점등 (계속 켜져 있을 때)"),
+               ("blink", "점멸 (깜빡일 때만 — 늘 켜진 상태등은 무시)")]
+
+
+class ZoneDialog(_Modal):
+    """빨간불 ROI 박스 한 개의 감시 조건."""
+
+    def __init__(self, parent, zone, color_cfg):
+        super().__init__(parent, f"감시 조건 - {zone.get('name', '')}")
+        self.zone = dict(zone)
+        light = zone.get("light_mode", "any")
+        default_hold = color_cfg.get("hold_sec", 0.2) if light == "any" else 0.5
+        lc = zone.get("learn") or {}
+        self.v = {
+            "name": tk.StringVar(value=zone.get("name", "")),
+            "mode": tk.StringVar(value=zone.get("mode", "color")),
+            "light": tk.StringVar(value=light),
+            "hold": tk.DoubleVar(value=float(zone.get("hold_sec", default_hold))),
+            "blink_count": tk.IntVar(value=int(zone.get("blink_count", 3))),
+            "blink_window": tk.DoubleVar(value=float(zone.get("blink_window", 4.0))),
+            "match": tk.IntVar(value=int(round(float(zone.get("match_score") or color_cfg.get("match_score", 0.45)) * 100))),
+        }
+        f = ttk.Frame(self, padding=14)
+        f.pack(fill="both", expand=True)
+        r = 0
+        ttk.Label(f, text="이름").grid(row=r, column=0, sticky="w", pady=3)
+        ttk.Entry(f, textvariable=self.v["name"], width=28).grid(row=r, column=1, columnspan=3, sticky="w")
+        r += 1
+        ttk.Label(f, text="감지 방식").grid(row=r, column=0, sticky="nw", pady=3)
+        box = ttk.Frame(f)
+        box.grid(row=r, column=1, columnspan=3, sticky="w")
+        ttk.Radiobutton(box, text="빨간불(색상)", value="color", variable=self.v["mode"]).pack(side="left")
+        ttk.Radiobutton(box, text="움직임(침입)", value="motion", variable=self.v["mode"]).pack(side="left", padx=8)
+        r += 1
+        ttk.Separator(f).grid(row=r, column=0, columnspan=4, sticky="ew", pady=6)
+        r += 1
+        ttk.Label(f, text="불빛 조건", font=("", 10, "bold")).grid(row=r, column=0, sticky="nw", pady=3)
+        box = ttk.Frame(f)
+        box.grid(row=r, column=1, columnspan=3, sticky="w")
+        for value, label in LIGHT_MODES:
+            ttk.Radiobutton(box, text=label, value=value, variable=self.v["light"]).pack(anchor="w")
+        r += 1
+        ttk.Label(f, text="점등 유지 시간(초)").grid(row=r, column=0, sticky="w", pady=3)
+        ttk.Spinbox(f, from_=0.1, to=10, increment=0.1, textvariable=self.v["hold"], width=6).grid(row=r, column=1, sticky="w")
+        ttk.Label(f, text="점등·둘 다: 이 시간 이상 켜지면 경보", foreground="#666").grid(
+            row=r, column=2, columnspan=2, sticky="w")
+        r += 1
+        ttk.Label(f, text="점멸 판정").grid(row=r, column=0, sticky="w", pady=3)
+        box = ttk.Frame(f)
+        box.grid(row=r, column=1, columnspan=3, sticky="w")
+        ttk.Spinbox(box, from_=0.5, to=30, increment=0.5, textvariable=self.v["blink_window"], width=5).pack(side="left")
+        ttk.Label(box, text="초 안에").pack(side="left", padx=(2, 8))
+        ttk.Spinbox(box, from_=2, to=20, increment=1, textvariable=self.v["blink_count"], width=4).pack(side="left")
+        ttk.Label(box, text="번 이상 깜빡이면 경보").pack(side="left", padx=2)
+        r += 1
+        ttk.Label(f, text="학습 일치 기준(%)").grid(row=r, column=0, sticky="w", pady=3)
+        ttk.Spinbox(f, from_=10, to=95, increment=5, textvariable=self.v["match"], width=6).grid(row=r, column=1, sticky="w")
+        ttk.Label(f, text="학습한 박스만 해당 (낮추면 민감)", foreground="#666").grid(row=r, column=2, columnspan=2, sticky="w")
+        r += 1
+        ttk.Separator(f).grid(row=r, column=0, columnspan=4, sticky="ew", pady=6)
+        r += 1
+        status = f"켜짐 학습 {len(lc.get('on') or [])}개 · 정상 상태 학습 {'있음' if lc.get('off') else '없음'}"
+        ttk.Label(f, text="이 박스 학습", font=("", 10, "bold")).grid(row=r, column=0, sticky="w")
+        ttk.Label(f, text=status).grid(row=r, column=1, columnspan=3, sticky="w")
+        r += 1
+        box = ttk.Frame(f)
+        box.grid(row=r, column=0, columnspan=4, sticky="w", pady=(4, 0))
+        ttk.Button(box, text="◎ 켜짐 학습 시작", command=lambda: self._finish("learn_on")).pack(side="left")
+        ttk.Button(box, text="○ 정상 상태 학습", command=lambda: self._finish("learn_off")).pack(side="left", padx=4)
+        if lc:
+            ttk.Button(box, text="학습 초기화", command=lambda: self._finish("reset_learning")).pack(side="left")
+        r += 1
+        btns = ttk.Frame(f)
+        btns.grid(row=r, column=0, columnspan=4, sticky="e", pady=(12, 0))
+        ttk.Button(btns, text="저장", command=lambda: self._finish(None)).pack(side="right", padx=4)
+        ttk.Button(btns, text="취소", command=self.cancel).pack(side="right")
+
+    def _num(self, key, cast, default):
+        try:
+            return cast(self.v[key].get())
+        except (tk.TclError, ValueError):
+            return default
+
+    def _finish(self, action):
+        z = self.zone
+        z["name"] = self.v["name"].get().strip() or z.get("name", "")
+        z["mode"] = self.v["mode"].get()
+        z["light_mode"] = self.v["light"].get()
+        z["hold_sec"] = max(0.05, self._num("hold", float, 0.5))
+        z["blink_count"] = max(2, self._num("blink_count", int, 3))
+        z["blink_window"] = max(0.5, self._num("blink_window", float, 4.0))
+        z["match_score"] = max(10, min(95, self._num("match", int, 45))) / 100.0
+        self.result = {"zone": z, "action": action}
+        self.destroy()
+
+
+# ---------------------------------------------------------------------- 경보 조건(조합 규칙)
+LINE_CHOICES = [("", "사용 안 함"), ("alarm", "꼬리물기·역방향"), ("pass", "통과(모든 통과)")]
+
+
+class RuleEditor(_Modal):
+    def __init__(self, parent, cfg, rule):
+        super().__init__(parent, "규칙 만들기" if rule is None else "규칙 수정")
+        self.cfg = cfg
+        rule = dict(rule or {})
+        self.rule = rule
+        members = {(m.get("kind"), m.get("id")): m for m in rule.get("members", [])}
+        self.v_name = tk.StringVar(value=rule.get("name", ""))
+        self.v_logic = tk.StringVar(value=rule.get("logic", "and"))
+        self.v_window = tk.DoubleVar(value=float(rule.get("window_sec", 3)))
+        self.v_enabled = tk.BooleanVar(value=bool(rule.get("enabled", True)))
+        f = ttk.Frame(self, padding=14)
+        f.pack(fill="both", expand=True)
+        ttk.Label(f, text="규칙 이름").grid(row=0, column=0, sticky="w", pady=3)
+        ttk.Entry(f, textvariable=self.v_name, width=30).grid(row=0, column=1, columnspan=2, sticky="w")
+        ttk.Label(f, text="조건").grid(row=1, column=0, sticky="nw", pady=3)
+        box = ttk.Frame(f)
+        box.grid(row=1, column=1, columnspan=2, sticky="w")
+        ttk.Radiobutton(box, text="모두 감지되면 (AND)", value="and", variable=self.v_logic).pack(anchor="w")
+        ttk.Radiobutton(box, text="하나라도 감지되면 (OR)", value="or", variable=self.v_logic).pack(anchor="w")
+        ttk.Label(f, text="AND 판정 시간(초)").grid(row=2, column=0, sticky="w", pady=3)
+        ttk.Spinbox(f, from_=0.5, to=60, increment=0.5, textvariable=self.v_window, width=6).grid(row=2, column=1, sticky="w")
+        ttk.Label(f, text="이 시간 안에 모두 감지돼야 경보", foreground="#666").grid(row=2, column=2, sticky="w")
+        ttk.Separator(f).grid(row=3, column=0, columnspan=3, sticky="ew", pady=6)
+        ttk.Label(f, text="대상 ROI", font=("", 10, "bold")).grid(row=4, column=0, sticky="nw")
+        lst = ttk.Frame(f)
+        lst.grid(row=4, column=1, columnspan=2, sticky="w")
+        self.zone_vars = {}
+        modes = {"any": "점등·점멸", "steady": "점등", "blink": "점멸"}
+        row = 0
+        for z in cfg.get("zones", []):
+            var = tk.BooleanVar(value=("zones", z["id"]) in members)
+            self.zone_vars[z["id"]] = var
+            kind = "움직임" if z.get("mode") == "motion" else f"빨간불·{modes.get(z.get('light_mode', 'any'), '')}"
+            ttk.Checkbutton(lst, text=f"■ {z.get('name', z['id'])}  ({kind})", variable=var).grid(
+                row=row, column=0, columnspan=2, sticky="w")
+            row += 1
+        self.line_vars = {}
+        for ln in cfg.get("lines", []):
+            cur = members.get(("lines", ln["id"]), {}).get("cond", "") if ("lines", ln["id"]) in members else ""
+            var = tk.StringVar(value=dict(LINE_CHOICES).get(cur, "사용 안 함"))
+            self.line_vars[ln["id"]] = var
+            ttk.Label(lst, text=f"━ {ln.get('name', ln['id'])}").grid(row=row, column=0, sticky="w")
+            ttk.Combobox(lst, textvariable=var, values=[label for _v, label in LINE_CHOICES], state="readonly",
+                         width=16).grid(row=row, column=1, sticky="w", padx=6)
+            row += 1
+        if row == 0:
+            ttk.Label(lst, text="먼저 빨간불 ROI 박스나 통과선을 그리세요.", foreground="#b00").grid(row=0, column=0)
+        ttk.Checkbutton(f, text="이 규칙 사용", variable=self.v_enabled).grid(row=5, column=1, sticky="w", pady=(8, 0))
+        btns = ttk.Frame(f)
+        btns.grid(row=6, column=0, columnspan=3, sticky="e", pady=(12, 0))
+        ttk.Button(btns, text="확인", command=self.ok).pack(side="right", padx=4)
+        ttk.Button(btns, text="취소", command=self.cancel).pack(side="right")
+
+    def ok(self):
+        members = [{"kind": "zones", "id": zid} for zid, var in self.zone_vars.items() if var.get()]
+        label_to_cond = {label: v for v, label in LINE_CHOICES}
+        for lid, var in self.line_vars.items():
+            cond = label_to_cond.get(var.get(), "")
+            if cond:
+                members.append({"kind": "lines", "id": lid, "cond": cond})
+        if not members:
+            messagebox.showwarning("규칙", "대상 ROI 를 하나 이상 고르세요.", parent=self)
+            return
+        logic = self.v_logic.get()
+        if logic == "and" and len(members) < 2:
+            if not messagebox.askyesno("규칙", "AND 는 대상이 2개 이상일 때 의미가 있습니다.\n하나만으로 저장할까요?",
+                                       parent=self):
+                return
+        try:
+            window = max(0.5, float(self.v_window.get()))
+        except (tk.TclError, ValueError):
+            window = 3.0
+        rule = dict(self.rule)
+        rule.update(name=self.v_name.get().strip() or rule.get("name") or "규칙", logic=logic, window_sec=window,
+                    enabled=bool(self.v_enabled.get()), members=members)
+        self.result = rule
+        self.destroy()
+
+
+class AlarmRulesDialog(_Modal):
+    """경보 조건: ROI 마다 따로 / 조합 규칙(AND·OR)."""
+
+    def __init__(self, parent, cfg):
+        super().__init__(parent, "경보 조건")
+        self.cfg = cfg
+        logic = cfg.get("alarm_logic") or {}
+        self.rules = [dict(r) for r in logic.get("rules", [])]
+        self.v_mode = tk.StringVar(value=logic.get("mode", "each"))
+        f = ttk.Frame(self, padding=14)
+        f.pack(fill="both", expand=True)
+        ttk.Label(f, text="경보를 언제 낼까요?", font=("", 12, "bold")).pack(anchor="w")
+        ttk.Radiobutton(f, text="ROI 마다 따로 — 어느 하나라도 감지되면 바로 경보 (기본)", value="each",
+                        variable=self.v_mode).pack(anchor="w", pady=(6, 0))
+        ttk.Radiobutton(f, text="조합 규칙으로만 — 아래 규칙이 맞을 때만 경보 (각 ROI 감지는 로그에만 기록)", value="rules",
+                        variable=self.v_mode).pack(anchor="w")
+        ttk.Label(f, text="규칙 목록 (더블클릭: 수정)").pack(anchor="w", pady=(10, 2))
+        self.listbox = tk.Listbox(f, height=8, width=78, activestyle="none")
+        self.listbox.pack(fill="both", expand=True)
+        self.listbox.bind("<Double-Button-1>", lambda _e: self.edit())
+        row = ttk.Frame(f)
+        row.pack(fill="x", pady=(6, 0))
+        ttk.Button(row, text="규칙 추가", command=self.add).pack(side="left")
+        ttk.Button(row, text="수정", command=self.edit).pack(side="left", padx=4)
+        ttk.Button(row, text="켜기/끄기", command=self.toggle).pack(side="left")
+        ttk.Button(row, text="삭제", command=self.delete).pack(side="left", padx=4)
+        ttk.Label(f, foreground="#555", justify="left", text=(
+            "예) '1번 경고등 점멸 AND 1번 통로 통과 (3초 안)' → 경고등이 깜빡이고 그 통로로 누군가 지나갈 때만 경보\n"
+            "예) '1번 경고등 OR 2번 경고등' → 둘 중 하나만 켜져도 경보 (이 규칙 이름으로 알림)")).pack(anchor="w", pady=(8, 0))
+        btns = ttk.Frame(f)
+        btns.pack(fill="x", pady=(12, 0))
+        ttk.Button(btns, text="저장", command=self.ok).pack(side="right", padx=4)
+        ttk.Button(btns, text="취소", command=self.cancel).pack(side="right")
+        self._refresh()
+
+    def _refresh(self):
+        from ..combine import rule_text
+
+        self.listbox.delete(0, "end")
+        for rule in self.rules:
+            self.listbox.insert("end", rule_text(rule, self.cfg))
+
+    def _selected(self):
+        sel = self.listbox.curselection()
+        return sel[0] if sel and sel[0] < len(self.rules) else None
+
+    def _edit_rule(self, rule):
+        res = RuleEditor(self, self.cfg, rule).show()
+        try:
+            self.grab_set()
+        except tk.TclError:
+            pass
+        return res
+
+    def add(self):
+        new_id = max((r.get("id", 0) for r in self.rules), default=0) + 1
+        res = self._edit_rule({"id": new_id, "name": f"규칙 {new_id}", "logic": "and", "window_sec": 3})
+        if res:
+            self.rules.append(res)
+            self._refresh()
+
+    def edit(self):
+        i = self._selected()
+        if i is None:
+            return
+        res = self._edit_rule(self.rules[i])
+        if res:
+            self.rules[i] = res
+            self._refresh()
+
+    def toggle(self):
+        i = self._selected()
+        if i is not None:
+            self.rules[i]["enabled"] = not self.rules[i].get("enabled", True)
+            self._refresh()
+
+    def delete(self):
+        i = self._selected()
+        if i is not None and messagebox.askyesno("규칙 삭제", "이 규칙을 지울까요?", parent=self):
+            del self.rules[i]
+            self._refresh()
+
+    def ok(self):
+        mode = self.v_mode.get()
+        if mode == "rules" and not any(r.get("enabled", True) for r in self.rules):
+            if not messagebox.askyesno("경보 조건", "사용 중인 규칙이 없어 경보가 나지 않습니다.\n"
+                                       "'ROI 마다 따로'로 저장할까요?", parent=self):
+                return
+            mode = "each"
+        self.result = {"mode": mode, "rules": self.rules}
+        self.destroy()

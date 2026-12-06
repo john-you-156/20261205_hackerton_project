@@ -29,7 +29,9 @@ DEFAULTS = {
     #            "learn": {"on": [켜짐 예시(색 범위+형태)...], "off": "정상 화면 png 파일명"}}
     # mode "color" = 빨간불(경고등) 색상 감지, "motion" = 움직임(침입) 감지
     "zones": [],
-    "lines": [],  # {"id": 1, "name": "통과선 1", "p1": [x, y], "p2": [x, y], "allowed": "both"}
+    "lines": [],
+    # 경보 조건: "each" = ROI 마다 따로 경보, "rules" = 아래 조합 규칙(AND/OR)으로만 경보 (gateguard/combine.py)
+    "alarm_logic": {"mode": "each", "rules": []},  # {"id": 1, "name": "통과선 1", "p1": [x, y], "p2": [x, y], "allowed": "both"}
     "detect": {
         "sensitivity": 55,        # 1~100, 높을수록 작은 변화도 움직임으로 봄
         "zone_occupancy": 0.12,   # 금지구역 면적 중 움직임 비율 기준

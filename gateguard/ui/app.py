@@ -20,7 +20,8 @@ from ..colorutil import DEFAULT_RED_HSV, hsv_to_hex
 from ..config import Config
 from ..paths import base_dir, data_dir
 from ..pipeline import Monitor
-from .dialogs import SettingsDialog, SourceDialog
+from ..combine import prune_members
+from .dialogs import AlarmRulesDialog, SettingsDialog, SourceDialog, ZoneDialog
 from .player import EventPlayer, FileClipSource, LiveClipSource
 
 DARK = "#1f2430"
@@ -140,6 +141,7 @@ class GateGuardApp:
         self.btn_freeze = button("⏸ 화면 정지", self.toggle_freeze)
         tk.Frame(bar, width=14, bg=DARK).pack(side="left")
         button("시험 경보", self.test_alarm)
+        button("경보 조건", self.open_rules, fg="#ffb3b3")
         button("설정", self.open_settings)
         button("녹화 폴더", lambda: open_path(self.monitor.records_root()))
         self.btn_update = button("⟳ 업데이트", self.run_update, fg="#9fe0ff")
@@ -263,6 +265,7 @@ class GateGuardApp:
         has_rois = bool(self.config["zones"] or self.config["lines"])
         if not has_rois or messagebox.askyesno("시연 모드", "기존 ROI 를 시연용 ROI 로 바꿀까요?", parent=self.root):
             demo.apply_preset(self.config)
+            self.config["alarm_logic"] = prune_members(self.config.data)
             self.config.save()
             self.monitor.calib_changed()
             self.monitor.rois_changed()
@@ -364,9 +367,11 @@ class GateGuardApp:
     def clear_rois(self):
         if not (self.config["zones"] or self.config["lines"]):
             return
-        if messagebox.askyesno("ROI 삭제", "금지구역·통과선을 모두 지울까요?", parent=self.root):
+        if messagebox.askyesno("ROI 삭제", "빨간불 박스·통과선을 모두 지울까요?\n(이 ROI 를 쓰는 경보 규칙도 정리됩니다)",
+                               parent=self.root):
             self.config["zones"] = []
             self.config["lines"] = []
+            self.config["alarm_logic"] = prune_members(self.config.data)
             self.config.save()
             self.monitor.rois_changed()
 
@@ -724,6 +729,8 @@ class GateGuardApp:
         menu = tk.Menu(self.root, tearoff=0)
         menu.add_command(label=item.get("name", ""), state="disabled")
         menu.add_separator()
+        if kind == "zones":
+            menu.add_command(label="감시 조건 설정… (점등/점멸·학습)", command=lambda: self.edit_zone(rid))
         menu.add_command(label="이름 변경…", command=lambda: self._rename(kind, rid))
         if kind == "zones":
             mvar = tk.StringVar(value=item.get("mode", "color"))
@@ -766,6 +773,46 @@ class GateGuardApp:
             self.monitor.rois_changed()
             self._refresh_swatch()
 
+    # ------------------------------------------------------------------ 감시 조건·경보 조건
+    def edit_zone(self, rid):
+        zone = next((z for z in self.config["zones"] if z["id"] == rid), None)
+        if zone is None:
+            return
+        res = ZoneDialog(self.root, zone, self.config["color"]).show()
+        if not res:
+            return
+        self._update_item("zones", rid, lambda it: it.update(res["zone"]))
+        modes = {"any": "점등·점멸", "steady": "점등", "blink": "점멸"}
+        z = res["zone"]
+        self.log(f"{z['name']} 감시 조건: {modes.get(z.get('light_mode'), '')}"
+                 + (f" ({z['blink_window']:g}초 안 {z['blink_count']}번)" if z.get("light_mode") == "blink" else ""))
+        action = res.get("action")
+        if action == "learn_on":
+            self.start_learn(rid)
+        elif action == "learn_off":
+            self.learn_off(rid)
+        elif action == "reset_learning" and messagebox.askyesno("학습 초기화", "이 박스의 학습을 지울까요?", parent=self.root):
+            self.reset_learning(rid)
+
+    def open_rules(self):
+        if not (self.config["zones"] or self.config["lines"]):
+            messagebox.showinfo("경보 조건", "먼저 빨간불 ROI 박스나 통과선을 그려 주세요.", parent=self.root)
+            return
+        res = AlarmRulesDialog(self.root, self.config.snapshot()).show()
+        if not res:
+            return
+        self.config["alarm_logic"] = res
+        self.config.save()
+        self.monitor.rois_changed()
+        self.log(self._logic_status())
+
+    def _logic_status(self):
+        logic = self.config["alarm_logic"] if "alarm_logic" in self.config.data else {}
+        rules = [r for r in logic.get("rules", []) if r.get("enabled", True)]
+        if logic.get("mode") == "rules" and rules:
+            return f"경보 방식: 조합 규칙 {len(rules)}개"
+        return "경보 방식: ROI 마다 따로"
+
     def _set_zone_mode(self, rid, mode):
         self._update_item("zones", rid, lambda it: it.update(mode=mode))
         self.log(f"ROI {rid} 감지 방식: {'빨간불(색상)' if mode == 'color' else '움직임(침입)'}")
@@ -786,6 +833,7 @@ class GateGuardApp:
     def _delete(self, kind, rid):
         if messagebox.askyesno("삭제", "이 ROI 를 삭제할까요?", parent=self.root):
             self.config[kind] = [it for it in self.config[kind] if it["id"] != rid]
+            self.config["alarm_logic"] = prune_members(self.config.data)
             self.config.save()
             self.monitor.rois_changed()
 
@@ -870,6 +918,7 @@ class GateGuardApp:
             f"처리: {m.fps:.1f} fps   화면보정: {'적용' if self.config['calib'] else '없음'}",
             f"감시: {'● 감시 중' if m.armed else '○ 대기'}",
             f"AI 확인: {m.ai_status}",
+            self._logic_status(),
             f"전송: 텔레그램 {'ON' if n['telegram_enabled'] else 'OFF'} / ntfy {'ON' if n['ntfy_enabled'] else 'OFF'}",
         ]
         self.lbl_status.configure(text="\n".join(lines))

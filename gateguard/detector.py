@@ -29,6 +29,8 @@ EVENT_KINDS = {
     "tailgate": "꼬리물기 의심 (연속 통과)",
     "reverse": "역방향 통과",
     "signal": "영상 신호 끊김",
+    "combo": "조합 조건 경보",
+    "pass": "통과",
 }
 
 
@@ -126,7 +128,11 @@ class ColorRule:
     - 정상(꺼짐) 학습이 있으면 평소에도 같은 색인 부분은 빼고 본다.
     """
 
-    BLINK_GAP = 0.6  # 이보다 짧게 꺼졌다 켜지면(깜빡임) 한 번의 점등으로 본다
+    BLINK_GAP = 0.6     # (둘 다 모드) 이보다 짧게 꺼졌다 켜지면 한 번의 점등으로 본다
+    MIN_PHASE = 0.08    # 점멸 판정: 켜짐/꺼짐 한 번의 최소 길이(노이즈 제외)
+    MAX_PHASE = 1.5     # 점멸 판정: 켜짐/꺼짐 한 번의 최대 길이(이보다 길면 깜빡임 아님)
+    STEADY_GLITCH = 0.15  # 점등 판정: 이보다 짧은 꺼짐은 무시
+    MODE_LABELS = {"any": "점등·점멸", "steady": "점등", "blink": "점멸"}
 
     def __init__(self, zone, work_w, work_h, color_cfg, params):
         self.zone = zone
@@ -145,8 +151,13 @@ class ColorRule:
         self.default_bounds = color_bounds(self.target, color_cfg.get("h_tol", 12), color_cfg.get("s_tol", 90),
                                            color_cfg.get("v_tol", 90))
         self.min_pixels = int(color_cfg.get("min_pixels", 15))
-        self.match_score = float(color_cfg.get("match_score", 0.45))
-        self.hold = float(color_cfg.get("hold_sec", 0.2))
+        self.match_score = float(zone.get("match_score") or color_cfg.get("match_score", 0.45))
+        self.light_mode = zone.get("light_mode", "any") if zone.get("light_mode") in self.MODE_LABELS else "any"
+        default_hold = 0.2 if self.light_mode == "any" else 0.5
+        self.hold = float(zone.get("hold_sec", color_cfg.get("hold_sec", default_hold) if self.light_mode == "any"
+                                   else default_hold))
+        self.blink_count = max(2, int(zone.get("blink_count", 3)))
+        self.blink_window = max(0.5, float(zone.get("blink_window", 4.0)))
         self.ignore_initial = bool(color_cfg.get("ignore_initial", True))
         self.cooldown = float(params["cooldown_sec"])
         learn_cfg = zone.get("learn") or {}
@@ -180,6 +191,13 @@ class ColorRule:
         self.pixels = 0
         self.best_box = None
         self.alert_until = 0.0
+        # 점멸·점등 판정용 상태
+        self.last_rise = None
+        self.last_fall = None
+        self.blink_rises = collections.deque()
+        self.blinks = 0
+        self.steady_start = None
+        self.state_text = ""
 
     def _off_mask(self, bounds):
         if self.off_hsv is None:
@@ -218,35 +236,82 @@ class ColorRule:
             self.best_box = (bx + x1, by + y1, bw, bh)
         return self.pixels >= self.min_pixels
 
+    def _track(self, lit, t):
+        """켜짐/꺼짐 전환을 따라가며 깜빡임 횟수와 연속 점등 시간을 계산."""
+        if lit and not self.lit:  # 켜짐
+            valid = False
+            if self.last_rise is not None and self.last_fall is not None:
+                on_dur = self.last_fall - self.last_rise
+                off_dur = t - self.last_fall
+                valid = (self.MIN_PHASE <= on_dur <= self.MAX_PHASE) and (self.MIN_PHASE <= off_dur <= self.MAX_PHASE)
+            if not valid:
+                self.blink_rises.clear()
+            self.blink_rises.append(t)
+            if self.steady_start is None or self.last_fall is None or t - self.last_fall > self.STEADY_GLITCH:
+                self.steady_start = t
+            self.last_rise = t
+        elif not lit and self.lit:  # 꺼짐
+            self.last_fall = t
+        if not lit and self.last_fall is not None and t - self.last_fall > self.STEADY_GLITCH:
+            self.steady_start = None
+        # 너무 오래 켜져 있거나 꺼져 있으면 깜빡임이 끝난 것
+        if lit and self.last_rise is not None and t - self.last_rise > self.MAX_PHASE:
+            self.blink_rises.clear()
+        if not lit and self.last_fall is not None and t - self.last_fall > self.MAX_PHASE:
+            self.blink_rises.clear()
+        while self.blink_rises and t - self.blink_rises[0] > self.blink_window:
+            self.blink_rises.popleft()
+        self.blinks = len(self.blink_rises)
+        self.lit = lit
+
+    def _condition(self, lit, t):
+        if self.light_mode == "blink":
+            return self.blinks >= self.blink_count
+        if self.light_mode == "steady":
+            return lit and self.steady_start is not None and t - self.steady_start >= self.hold
+        return lit and self.start is not None and t - self.start >= self.hold
+
     def update(self, work, t):
         lit = self.measure(work)
+        self._track(lit, t)
+        gap = self.MAX_PHASE + 0.2 if self.light_mode == "blink" else self.BLINK_GAP
+        if lit:
+            self.off_since = None
+            if self.start is None:
+                self.start = t
+        else:
+            if self.off_since is None:
+                self.off_since = t
+            elif t - self.off_since >= gap:
+                self.start = None
+                self.fired = False
+        if self.light_mode == "blink":
+            self.state_text = f"점멸 {self.blinks}/{self.blink_count}회"
+        elif self.light_mode == "steady":
+            dur = t - self.steady_start if (lit and self.steady_start is not None) else 0.0
+            self.state_text = f"점등 {dur:.1f}/{self.hold:.1f}초"
+        else:
+            self.state_text = ""
         if self.first:
             self.first = False
             if lit and self.ignore_initial:
                 self.fired = True  # 처음부터 켜져 있던 불: 한 번 꺼졌다 다시 켜질 때만 경보
-        if lit:
-            self.lit = True
-            self.off_since = None
-            if self.start is None:
-                self.start = t
-            if not self.fired and t - self.start >= self.hold and t - self.last_fire >= self.cooldown:
-                how = f"학습 일치 {self.score:.0%}" if self.learned else f"지정 색 {self.pixels}px"
-                return {
-                    "type": "color",
-                    "rule": "color",
-                    "rule_id": self.id,
-                    "name": self.name,
-                    "detail": f"{how} ({t - self.start:.1f}초 지속)",
-                    "needs_ai": False,
-                }
-        else:
-            self.lit = False
-            # 깜빡이는 경고등은 짧게 꺼져도 같은 불로 본다
-            if self.off_since is None:
-                self.off_since = t
-            elif t - self.off_since >= self.BLINK_GAP:
-                self.start = None
-                self.fired = False
+        if self._condition(lit, t) and not self.fired and t - self.last_fire >= self.cooldown:
+            how = f"학습 일치 {self.score:.0%}" if self.learned else f"지정 색 {self.pixels}px"
+            if self.light_mode == "blink":
+                cond = f"점멸 {self.blinks}회({self.blink_window:g}초 안)"
+            elif self.light_mode == "steady":
+                cond = f"점등 {t - self.steady_start:.1f}초 유지"
+            else:
+                cond = f"{t - (self.start or t):.1f}초 지속"
+            return {
+                "type": "color",
+                "rule": "color",
+                "rule_id": self.id,
+                "name": self.name,
+                "detail": f"{cond} / {how}",
+                "needs_ai": False,
+            }
         return None
 
     def accept(self, t):
@@ -406,6 +471,8 @@ class LineRule:
         prev = [p for p in self.passes if p[1] == direction]
         self.passes.append((start_t, direction))
         arrow = "A→B" if direction == "AtoB" else "B→A"
+        events.append({"type": "pass", "rule": "line", "rule_id": self.id, "name": self.name,
+                       "detail": f"{arrow} 통과", "needs_ai": False})
         if self.allowed in ("AtoB", "BtoA") and direction != self.allowed:
             if self._cooldown_ok("reverse", t):
                 self.last_fire["reverse"] = t

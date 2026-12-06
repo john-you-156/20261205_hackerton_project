@@ -9,6 +9,7 @@ import cv2
 from . import geometry as geo
 from .alarm import AlarmPlayer
 from .capture import VideoSource
+from .combine import RuleCombiner
 from .detector import EVENT_KINDS, MotionDetector, RuleEngine
 from .eventlog import EventLog
 from .notifier import Notifier
@@ -23,6 +24,7 @@ SPOKEN = {
     "reverse": "역방향 통과",
     "signal": "영상 신호 끊김",
     "test": "시험 경보",
+    "combo": "조합 경보",
 }
 
 
@@ -48,6 +50,7 @@ class Monitor:
         self.view_raw = False
         self.calib_preview = []
         self.rules = None
+        self.combiner = RuleCombiner(self.cfg.get("alarm_logic"), self.cfg["detect"]["cooldown_sec"])
         self.zone_masks_work = {}
         self.events = []
         self.fps = 0.0
@@ -201,6 +204,7 @@ class Monitor:
                                 work_size=(ww, wh), color_cfg=self.cfg.get("color"))
         self.zone_masks_work = {z["id"]: geo.poly_mask(z["points"], ww, wh) for z in self.cfg["zones"]
                                 if len(z["points"]) >= 3 and z.get("mode") == "motion"}
+        self.combiner = RuleCombiner(self.cfg.get("alarm_logic"), self.cfg["detect"]["cooldown_sec"])
         self._rules_dirty = False
 
     def _loop(self):
@@ -291,6 +295,13 @@ class Monitor:
                         ev["detail"] += f" / AI 사람 확인 {len(boxes)}명"
                     rule.accept(t)
                 confirmed.append(ev)
+            if self.combiner.active:
+                for ev in confirmed:
+                    if ev["type"] != "pass":
+                        self._log(f"[감지] {ev['name']} {EVENT_KINDS.get(ev['type'], '')} - {ev.get('detail', '')}")
+                confirmed = self.combiner.feed(confirmed, t)
+            else:
+                confirmed = [ev for ev in confirmed if ev["type"] != "pass"]
 
         disp = work.copy()
         draw_rois(disp, self.cfg["zones"], self.cfg["lines"], self.rules, t, self.cfg.get("color"))

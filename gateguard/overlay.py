@@ -160,6 +160,8 @@ def draw_rois(frame, zones, lines, rules=None, now=None, color_cfg=None):
             if rule.off_hsv is not None:
                 label += " ·배경"
             label += " ON" if lit else ""
+            if rule.light_mode != "any":
+                label += f"  {rule.state_text}"
         tw, th = TEXT.put(frame, label, (top[0] + 16, top[1] - 4), 14, WHITE, (40, 40, 40), anchor="lb")
         sx, sy = int(top[0]), int(top[1] - 4 - th)
         cv2.rectangle(frame, (sx, sy), (sx + 14, sy + th), swatch, -1)
