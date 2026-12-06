@@ -22,8 +22,8 @@ from ..paths import base_dir, data_dir
 from ..overlay import draw_rois
 from ..pipeline import Monitor
 from ..combine import prune_members
-from ..detector import entry_arrow, guess_entry_dir
-from .dialogs import AlarmRulesDialog, EntryDialog, SettingsDialog, SourceDialog, ZoneDialog
+from ..detector import BRIGHT_DEFAULTS, auto_threshold, entry_arrow, guess_entry_dir, white_mask
+from .dialogs import AlarmRulesDialog, BrightDialog, EntryDialog, SettingsDialog, SourceDialog, ZoneDialog
 from .player import EventPlayer, FileClipSource, LiveClipSource
 from .playbar import PlaybackBar
 from .telegram_dialog import TelegramDialog
@@ -32,10 +32,10 @@ DARK = "#1f2430"
 BTN = {"bg": "#2f3646", "fg": "white", "activebackground": "#465066", "activeforeground": "white",
        "relief": "flat", "bd": 0, "padx": 10, "pady": 6, "cursor": "hand2"}
 
-TWO_POINT = ("line", "rect", "learn", "pick", "entry", "crop")
+TWO_POINT = ("line", "rect", "learn", "pick", "entry", "crop", "bright")
 
 ZOOM_HINT = "   |   🔍 휠: 확대·축소, 오른쪽 버튼 끌기: 이동, 0 키: 원래 크기"
-LOUPE_MODES = ("learn", "pick", "rect", "calib", "entry", "crop")  # 커서 옆 돋보기 창을 띄우는 설정
+LOUPE_MODES = ("learn", "pick", "rect", "calib", "entry", "crop", "bright")  # 커서 옆 돋보기 창을 띄우는 설정
 LOUPE_PX = 180   # 돋보기 창 크기(화면 픽셀)
 LOUPE_MAG = 6    # 돋보기 배율(영상 1픽셀 → 6픽셀)
 LOUPE_HIDE_SCALE = 4.0  # 화면이 이미 이만큼 확대돼 있으면 돋보기 창은 숨김
@@ -51,6 +51,7 @@ HINTS = {
              "다 그리면 지나가는 방향(양방향/한 방향)을 고릅니다 (Esc 취소)",
     "line": "통과선: 통로를 가로질러 드래그(또는 두 점 클릭). A쪽→B쪽이 통과 방향 기준이 됩니다 (Esc 취소)",
     "calib": "화면 보정: CCTV 화면(또는 분할화면 한 칸)의 네 모서리를 클릭 (Esc 취소)",
+    "bright": "흰색 면적 박스: 경광등(작은 전구)의 흰 부분을 넉넉히 감싸게 드래그 — 불이 꺼진 평소 장면에서 그리세요 (Esc 취소)",
     "crop": "영상 확대: 크게 볼 구역(예: 게이트 주변)을 드래그하세요. 그 구역만 키워서 감시·녹화합니다 (Esc 취소)",
 }
 HINTS = {k: v + ZOOM_HINT for k, v in HINTS.items()}
@@ -166,6 +167,7 @@ class GateGuardApp:
         self.btn_rect = button("■ 빨간불 ROI 박스", lambda: self.toggle_mode("rect"), fg="#ff8a8a")
         self.btn_learn = button("◎ 켜짐 학습", lambda: self.toggle_mode("learn"), fg="#9fe0ff")
         button("○ 정상 상태 학습", lambda: self.learn_off(None), fg="#9fe0ff")
+        self.btn_bright = button("□ 흰색 면적 박스", lambda: self.toggle_mode("bright"), fg="#d0f4ff")
         self.btn_entry = button("▣ 연속 입장 박스", lambda: self.toggle_mode("entry"), fg="#ffb86b")
         if self.lines_on:
             button("━ 통과선(꼬리물기)", lambda: self.set_mode("line"), fg="#ffd84d")
@@ -389,10 +391,11 @@ class GateGuardApp:
     def _refresh_mode_buttons(self):
         """지금 어떤 설정을 하는 중인지 해당 버튼을 노랗게 표시."""
         active = {"bg": "#f5c518", "fg": "black", "activebackground": "#ffd84d", "activeforeground": "black"}
-        normal_fg = {"rect": "#ff8a8a", "learn": "#9fe0ff", "calib": "white", "entry": "#ffb86b", "crop": "#ffd84d"}
+        normal_fg = {"rect": "#ff8a8a", "learn": "#9fe0ff", "calib": "white", "entry": "#ffb86b", "crop": "#ffd84d",
+                     "bright": "#d0f4ff"}
         buttons = {"rect": getattr(self, "btn_rect", None), "learn": getattr(self, "btn_learn", None),
                    "calib": getattr(self, "calib_btn", None), "entry": getattr(self, "btn_entry", None),
-                   "crop": getattr(self, "btn_crop", None)}
+                   "crop": getattr(self, "btn_crop", None), "bright": getattr(self, "btn_bright", None)}
         for mode, btn in buttons.items():
             if btn is None:
                 continue
@@ -624,7 +627,8 @@ class GateGuardApp:
             if abs(p2[0] - p1[0]) * w * s < 4 or abs(p2[1] - p1[1]) * h * s < 4:
                 return
         {"rect": self._finish_rect, "learn": self._finish_learn, "pick": self._finish_pick,
-         "entry": self._finish_entry, "crop": self._finish_crop}.get(self.mode, self._finish_line)(p2)
+         "entry": self._finish_entry, "crop": self._finish_crop,
+         "bright": self._finish_bright}.get(self.mode, self._finish_line)(p2)
 
     def _finish_rect(self, p2):
         p1 = self.draft[0]
@@ -665,6 +669,91 @@ class GateGuardApp:
         self.config.save()
         self.monitor.rois_changed()
         self.log(f"{zone['name']} 추가: {self._entry_text(zone)}  (박스를 오른쪽 클릭하면 다시 설정)")
+
+    # ------------------------------------------------------------------ 흰색 면적 박스
+    def _bright_measure(self, zone):
+        """지금 장면에서 zone 박스의 (흰색 px, 박스 면적, 자동 기준값)."""
+        clean = self._clean_quiet()
+        size = self.monitor.work_size()
+        if clean is None or not size:
+            return None
+        x1, y1, x2, y2 = self._zone_px_rect(zone, *size)
+        if x2 <= x1 or y2 <= y1:
+            return None
+        mask = geo.poly_mask(zone["points"], *size)[y1:y2, x1:x2]
+        thr = zone.get("bright_thr") or auto_threshold(clean, (x1, y1, x2, y2), mask)
+        binary = white_mask(clean, (x1, y1, x2, y2), mask, thr)
+        return int(cv2.countNonZero(binary)), float(max(1, cv2.countNonZero(mask))), int(thr)
+
+    def _finish_bright(self, p2):
+        p1 = self.draft[0]
+        if self.view:
+            s, _ox, _oy, w, h = self.view
+            if abs(p2[0] - p1[0]) * w * s < 5 or abs(p2[1] - p1[1]) * h * s < 5:
+                return  # 너무 작음(클릭 실수)
+        x1, y1, x2, y2 = self._norm_rect(p1, p2)
+        zid = self.config.next_id("zones")
+        n = sum(1 for z in self.config["zones"] if z.get("mode") == "bright") + 1
+        zone = {"id": zid, "name": f"흰색 {n}", "mode": "bright",
+                "points": [[x1, y1], [x2, y1], [x2, y2], [x1, y2]], "light_mode": "any", "hold_sec": 0.3,
+                "bright_ratio": BRIGHT_DEFAULTS["bright_ratio"], "bright_add": BRIGHT_DEFAULTS["bright_add"]}
+        m = self._bright_measure(zone)
+        if m is not None:  # 그린 지금 장면 = 평소, 기준값은 자동(Otsu)
+            zone["bright_thr"] = m[2]
+            zone["bright_base_frac"] = round(m[0] / m[1], 6)
+        self.cancel_draw()
+        res = BrightDialog(self.root, zone, self._clean_quiet, self.monitor.work_size, new=True).show()
+        if res:
+            zone = res
+        self.config["zones"] = self.config["zones"] + [zone]
+        self.config.save()
+        self.monitor.rois_changed()
+        self.log(f"{zone['name']} 추가: {self._bright_text(zone)}  (박스 오른쪽 클릭 → 흰색 면적 설정)")
+
+    @staticmethod
+    def _bright_text(zone):
+        ratio = zone.get("bright_ratio", BRIGHT_DEFAULTS["bright_ratio"])
+        add = zone.get("bright_add", BRIGHT_DEFAULTS["bright_add"])
+        base = "학습함" if zone.get("bright_base_frac") is not None else "자동"
+        return (f"밝기 {zone.get('bright_thr', BRIGHT_DEFAULTS['bright_thr'])} 이상 = 흰색, "
+                f"평소({base})의 {ratio:g}배·+{add}px 이상 넓어지면 경보")
+
+    def edit_bright(self, rid):
+        zone = next((z for z in self.config["zones"] if z["id"] == rid), None)
+        if zone is None:
+            return
+        res = BrightDialog(self.root, zone, self._clean_quiet, self.monitor.work_size).show()
+        if not res:
+            return
+        self._update_item("zones", rid, lambda it: it.update(res))
+        self.log(f"{res['name']}: {self._bright_text(res)}")
+
+    def relearn_bright(self, rid):
+        zone = next((z for z in self.config["zones"] if z["id"] == rid), None)
+        m = self._bright_measure(zone) if zone else None
+        if m is None:
+            return
+        frac = round(m[0] / m[1], 6)
+        self._update_item("zones", rid, lambda it: it.update(bright_base_frac=frac))
+        self.log(f"{zone['name']}: 지금 장면을 평소로 학습 — 흰색 {m[0]}픽셀")
+
+    def to_bright(self, rid):
+        """빨간불(색) 박스를 흰색 면적 감지로 바꾸기(색 학습은 그대로 보관)."""
+        zone = next((z for z in self.config["zones"] if z["id"] == rid), None)
+        if zone is None:
+            return
+        z = dict(zone, mode="bright")
+        z.setdefault("bright_ratio", BRIGHT_DEFAULTS["bright_ratio"])
+        z.setdefault("bright_add", BRIGHT_DEFAULTS["bright_add"])
+        m = self._bright_measure(z)
+        if m is not None:
+            z.setdefault("bright_thr", m[2])
+            z.setdefault("bright_base_frac", round(m[0] / m[1], 6))
+        res = BrightDialog(self.root, z, self._clean_quiet, self.monitor.work_size, new=True).show()
+        if not res:
+            return
+        self._update_item("zones", rid, lambda it: it.update(res))
+        self.log(f"{res['name']}: 흰색 면적 감지로 변경 — {self._bright_text(res)}")
 
     @staticmethod
     def _entry_text(zone):
@@ -721,6 +810,10 @@ class GateGuardApp:
             self.frozen_clean = None
             self.btn_freeze.configure(text="⏸ 화면 정지", bg=BTN["bg"])
             self.last_disp = -1
+
+    def _clean_quiet(self):
+        """지금 보고 있는 장면(글자·박스 없음). 없으면 None — 알림 창 없이(미리보기용)."""
+        return self.frozen_clean if self.frozen else self.shown_clean
 
     def _current_clean(self):
         clean = self.frozen_clean if self.frozen else self.shown_clean
@@ -1055,8 +1148,8 @@ class GateGuardApp:
             return
         pts = [self._to_canvas(p) for p in self.draft]
         color = {"rect": "#ff4d4d", "line": "#ffd84d", "calib": "#33dd66", "learn": "#5ad1ff",
-                 "pick": "#ffffff", "entry": "#ff9b3d", "crop": "#ffd84d"}.get(self.mode, "white")
-        if self.mode in ("rect", "learn", "pick", "entry", "crop"):
+                 "pick": "#ffffff", "entry": "#ff9b3d", "crop": "#ffd84d", "bright": "#00dcff"}.get(self.mode, "white")
+        if self.mode in ("rect", "learn", "pick", "entry", "crop", "bright"):
             if self.mouse:
                 (x1, y1), (x2, y2) = pts[0], self.mouse
                 c.create_rectangle(x1, y1, x2, y2, outline=color, width=2, dash=(6, 3), tags="draft")
@@ -1096,6 +1189,18 @@ class GateGuardApp:
         menu = tk.Menu(self.root, tearoff=0)
         menu.add_command(label=item.get("name", ""), state="disabled")
         menu.add_separator()
+        if kind == "zones" and item.get("mode") == "bright":
+            menu.add_command(label="흰색 면적 설정… (밝기 기준값·평소·몇 배)", command=lambda: self.edit_bright(rid))
+            menu.add_command(label="지금 장면을 평소로 학습 (불 꺼졌을 때)", command=lambda: self.relearn_bright(rid))
+            menu.add_command(label="이름 변경…", command=lambda: self._rename(kind, rid))
+            menu.add_separator()
+            menu.add_command(label="빨간불(색상) 감지로 되돌리기", command=lambda: self._set_zone_mode(rid, "color"))
+            menu.add_command(label="삭제", command=lambda: self._delete(kind, rid))
+            try:
+                menu.tk_popup(e.x_root, e.y_root)
+            finally:
+                menu.grab_release()
+            return
         if kind == "zones" and item.get("mode") == "entry":
             menu.add_command(label="연속 입장 조건 설정… (양방향/한 방향·몇 초 안 몇 명)",
                              command=lambda: self.edit_entry(rid))
@@ -1118,6 +1223,7 @@ class GateGuardApp:
                                  command=lambda: self._set_zone_mode(rid, "color"))
             menu.add_radiobutton(label="감지 방식: 움직임(침입)", value="motion", variable=mvar,
                                  command=lambda: self._set_zone_mode(rid, "motion"))
+            menu.add_command(label="감지 방식: 흰색 면적(밝기 이진화)로 바꾸기…", command=lambda: self.to_bright(rid))
             menu.add_separator()
             lc = item.get("learn") or {}
             menu.add_command(label=f"켜짐 학습 (불빛 드래그)…   현재 {len(lc.get('on') or [])}개",
@@ -1159,6 +1265,9 @@ class GateGuardApp:
             return
         if zone.get("mode") == "entry":
             self.edit_entry(rid)
+            return
+        if zone.get("mode") == "bright":
+            self.edit_bright(rid)
             return
         res = ZoneDialog(self.root, zone, self.config["color"]).show()
         if not res:
@@ -1218,7 +1327,8 @@ class GateGuardApp:
 
     def _set_zone_mode(self, rid, mode):
         self._update_item("zones", rid, lambda it: it.update(mode=mode))
-        self.log(f"ROI {rid} 감지 방식: {'빨간불(색상)' if mode == 'color' else '움직임(침입)'}")
+        names = {"color": "빨간불(색상)", "motion": "움직임(침입)", "bright": "흰색 면적"}
+        self.log(f"ROI {rid} 감지 방식: {names.get(mode, mode)}")
 
     def _rename(self, kind, rid):
         item = next((it for it in self.config[kind] if it["id"] == rid), None)

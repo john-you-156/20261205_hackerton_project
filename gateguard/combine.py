@@ -16,7 +16,8 @@ ROI 들의 감지(빨간불 박스의 점등·점멸, 연속 입장 박스의 �
 """
 
 LINE_CONDS = {"alarm": "꼬리물기·역방향", "pass": "통과"}
-SHORT = {"color": "빨간불", "zone": "침입", "tailgate": "꼬리물기", "reverse": "역방향", "pass": "통과",
+SHORT = {"color": "빨간불", "bright": "흰색면적",
+         "zone": "침입", "tailgate": "꼬리물기", "reverse": "역방향", "pass": "통과",
          "entry": "연속입장"}
 
 
@@ -74,7 +75,7 @@ class RuleCombiner:
             if member.get("cond", "alarm") == "pass":
                 return ev.get("type") == "pass"
             return ev.get("type") in ("tailgate", "reverse")
-        return ev.get("type") in ("color", "zone", "entry")
+        return ev.get("type") in ("color", "zone", "entry", "bright")
 
     def feed(self, detections, t):
         """이번 프레임의 감지 목록 → 조합 경보 목록."""

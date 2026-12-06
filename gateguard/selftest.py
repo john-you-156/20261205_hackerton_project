@@ -15,6 +15,8 @@
   6) 구간 점멸 학습 : 17.5~20.5초 구간만 보고 1번 경광등을 찾아 박스·점멸 조건·켜짐/정상 학습을 자동으로 만든 뒤
                       영상 전체를 돌려 1번 경광등 경보 1번(2번 경광등은 박스 없음 → 경보 없음)
   7) 영상 확대      : 게이트 주변만 2배로 확대(ROI 자동 이동)해도 1) 과 같은 경보 4개
+  8) 흰색 면적      : 작은 전구의 흰 부분이 3x3 → 7x7 픽셀로 넓어지는 영상에서 흰색 면적 경보 1번
+                      (박스 밖 흰 옷 사람은 무시)
 """
 import os
 import queue
@@ -35,6 +37,25 @@ def _frame_at(video, t, fps):
     ok, frame = cap.read()
     cap.release()
     return frame if ok else None
+
+
+def make_bright_video(path, seconds=9, fps=15):
+    """흰색 면적 시험 영상: 4.5~6.5초에 작은 전구의 흰 부분이 넓어짐 + 박스 밖 흰 옷 사람."""
+    w, h = 640, 360
+    wr = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+    rng = np.random.default_rng(3)
+    for i in range(int(seconds * fps)):
+        t = i / fps
+        f = np.full((h, w, 3), 105, np.uint8)
+        cv2.rectangle(f, (300, 180), (330, 204), (45, 45, 50), -1)
+        r = 3 if 4.5 <= t < 6.5 else 1
+        cv2.rectangle(f, (315 - r, 190 - r), (315 + r, 190 + r), (250, 250, 250), -1)
+        x = int(-60 + t * 90)
+        cv2.rectangle(f, (x, 250), (x + 40, 340), (245, 245, 245), -1)
+        f = np.clip(f.astype(np.int16) + rng.normal(0, 4, f.shape).astype(np.int16), 0, 255).astype(np.uint8)
+        wr.write(f)
+    wr.release()
+    return [[295 / w, 175 / h], [335 / w, 175 / h], [335 / w, 209 / h], [295 / w, 209 / h]]
 
 
 def _run(cfg, video):
@@ -234,10 +255,18 @@ def run_selftest(video=None, keep=False):
     cfg7["crop"] = crop
     passes.append(("7) 영상 확대 (게이트 주변 2배, ROI 자동 이동)", cfg7, sorted(demo.EXPECTED)))
 
+    bright_video = os.path.join(home, "bright.mp4")
+    box = make_bright_video(bright_video)
+    cfg8 = base_cfg("config_bright.json")
+    cfg8["zones"] = [{"id": 1, "name": "전구 흰색", "mode": "bright", "points": box, "bright_thr": 200,
+                      "bright_base_frac": round(9 / (40 * 34), 6), "bright_ratio": 1.5, "bright_add": 3}]
+    passes.append(("8) 흰색 면적 (전구 흰 부분이 넓어지면)", cfg8, ["bright"], None, bright_video))
+
     result = 0
     for title, cfg, expected, *extra in passes:
         print(f"\n[{title}]")
-        evs = _run(cfg, video)
+        evs = _run(cfg, extra[1] if len(extra) > 1 else video)
+        extra = [x for x in extra[:1] if x]
         got = sorted(e["name"] if e["type"] == "combo" else e["type"] for e in evs)
         ok = got == sorted(expected)
         if extra and ok:

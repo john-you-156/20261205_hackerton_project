@@ -27,7 +27,7 @@
 ## 개발·검사 명령 (어느 PC 든 Python 3.9+ 64bit)
 ```
 pip install -r requirements.txt
-python main.py --selftest      # 필수: 합성 개찰구 영상으로 7가지 점검, 끝에 "결과: 통과 ✅"
+python main.py --selftest      # 필수: 합성 영상으로 8가지 점검, 끝에 "결과: 통과 ✅"
 python main.py --demo          # 시연 모드(화면)
 python main.py                 # 일반 실행
 ```
@@ -41,7 +41,8 @@ main.py                     진입점 (--demo, --selftest, --make-demo)
 gateguard/capture.py        영상 입력(USB/HDMI/파일). 파일은 실제 시간에 맞춰 재생(무거우면 색 변환 없이 건너뜀), GPU 디코딩 시도
 gateguard/pipeline.py       감시 루프: 보정→(영상 확대 구역)→축소→움직임(MOG2)→판정→경보·스냅샷·녹화·전송
                             원본→작업 화면 행렬 하나(_matrix)에 보정·확대가 합쳐짐. config["crop"]=[x1,y1,x2,y2](보정 화면 비율)
-gateguard/detector.py       판정: ColorRule(경광등 점등/점멸·학습), EntryRule(연속 입장 박스, 양방향), ZoneRule(움직임), LineRule(꺼 둠)
+gateguard/detector.py       판정: ColorRule(경광등 점등/점멸·학습), BrightRule(흰색 면적: 이진화 흰 점 면적이 평소의 ○배↑,
+                            ColorRule 상속 — 점등/점멸·경보 처리 공유, mode "bright"), EntryRule(연속 입장, 양방향), ZoneRule(움직임)
 gateguard/combine.py        경보 조건 AND/OR 규칙
 gateguard/learn.py          경광등 켜짐/정상 학습(색 범위+형태)
 gateguard/segment_learn.py  영상 구간(A~B)에서 깜빡이는 불빛 찾기 → 점멸 조건·켜짐/정상 학습 자동, 판정으로 확인
@@ -50,9 +51,10 @@ gateguard/notifier.py       텔레그램 전송 큐
 gateguard/updates.py        Victus: 새 버전 ZIP·L540 상태 파일 확인
 gateguard/overlay.py        영상 위 표시(한글)
 gateguard/demo.py           합성 시연 영상(demo_gate_v2.mp4) + ROI 프리셋
-gateguard/selftest.py       화면 없는 점검 7가지
+gateguard/selftest.py       화면 없는 점검 8가지
 gateguard/ui/app.py         메인 화면(돋보기·휠 확대 포함), ui/dialogs.py 설정 창들, ui/playbar.py 파일 재생 막대(오른쪽 끌기 구간 선택),
-                            ui/player.py 이벤트 영상 창, ui/entry_preview.py 연속 입장 설정 창의 움직이는 예시
+                            ui/player.py 이벤트 영상 창, ui/entry_preview.py 연속 입장 설정 창의 움직이는 예시,
+                            ui/dialogs.py BrightDialog(흰색 면적 설정: 기준값 슬라이더 + 실시간 이진화 미리보기)
 tools/auto_build.py         L540 상주 자동 빌드·전달·상태 파일
 tools/update.ps1            Victus 업데이트(설정·학습·녹화 보존)
 build.bat / make_zip.bat    L540 빌드

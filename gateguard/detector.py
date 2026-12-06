@@ -34,6 +34,7 @@ EVENT_KINDS = {
     "combo": "조합 조건 경보",
     "pass": "통과",
     "entry": "연속 입장 (꼬리물기 의심)",
+    "bright": "흰색 면적 증가 (경광등)",
 }
 
 
@@ -331,6 +332,97 @@ class ColorRule:
 
     def reject(self, _t):
         pass
+
+
+BRIGHT_DEFAULTS = {"bright_thr": 200, "bright_ratio": 1.5, "bright_add": 3}
+
+
+def white_mask(work, rect, mask, thr):
+    """박스 안을 흑백으로 바꿔 기준값 이상 = 흰색(255), 미만 = 0 (이진화)."""
+    x1, y1, x2, y2 = rect
+    if x2 <= x1 or y2 <= y1:
+        return None
+    gray = cv2.cvtColor(work[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
+    _t, binary = cv2.threshold(gray, int(thr) - 1, 255, cv2.THRESH_BINARY)
+    return cv2.bitwise_and(binary, mask) if mask is not None and mask.shape == binary.shape else binary
+
+
+def auto_threshold(work, rect, mask=None):
+    """밝은 점과 어두운 바탕을 가르는 기준값(Otsu). 너무 낮거나 높지 않게 120~245."""
+    x1, y1, x2, y2 = rect
+    gray = cv2.cvtColor(work[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
+    vals = gray[mask > 0] if mask is not None and mask.shape == gray.shape else gray.reshape(-1)
+    if vals.size < 4:
+        return BRIGHT_DEFAULTS["bright_thr"]
+    t, _b = cv2.threshold(vals.reshape(-1, 1), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    return int(min(245, max(120, round(t))))
+
+
+class BrightRule(ColorRule):
+    """흰색 면적 감지: 박스 안을 이진화(기준값 이상 = 흰색)해서 흰 점 면적을 세고,
+    평소 면적보다 bright_ratio 배(그리고 bright_add 픽셀) 이상 넓어지면 '켜짐'.
+    켜짐 이후 판정(점등/점멸/둘 다, 유지 시간, 경보·쿨다운)은 ColorRule 과 같다.
+
+    평소 면적: '평소 학습'으로 저장한 값(박스 면적 대비 비율로 저장 → 확대·해상도가 바뀌어도 유지).
+    학습 전이면 최근 몇 초의 '꺼짐' 상태 면적 하위 25% 값을 평소로 쓴다(시작 후 1초 동안은 경보 없음).
+    """
+
+    HISTORY = 150  # 자동 평소 면적: 최근 꺼짐 상태 면적 몇 개(약 10초)
+
+    def __init__(self, zone, work_w, work_h, color_cfg, params):
+        zone = dict(zone)
+        zone.pop("learn", None)  # 색 학습은 쓰지 않음
+        super().__init__(zone, work_w, work_h, color_cfg, params)
+        self.name = zone.get("name") or f"흰색 {self.id}"
+        self.thr = int(zone.get("bright_thr", BRIGHT_DEFAULTS["bright_thr"]))
+        self.ratio = max(1.0, float(zone.get("bright_ratio", BRIGHT_DEFAULTS["bright_ratio"])))
+        self.add = max(0, int(zone.get("bright_add", BRIGHT_DEFAULTS["bright_add"])))
+        frac = zone.get("bright_base_frac")
+        self.base_learned = frac is not None
+        self.base = float(frac) * self.area if frac is not None else None
+        self.history = collections.deque(maxlen=self.HISTORY)
+        self.white = 0
+        self.need = None
+        self.white_px = None  # 영상 위 표시용(박스 안 흰 점 마스크)
+        self.target = [0, 0, 255]
+
+    def baseline(self):
+        if self.base is not None:
+            return self.base
+        if len(self.history) >= 15:
+            return float(np.percentile(self.history, 25))  # 하위 25%: 시작할 때 켜져 있어도 평소가 커지지 않게
+        return None
+
+    def threshold_area(self):
+        base = self.baseline()
+        if base is None:
+            return None
+        return max(base * self.ratio, base + self.add, 1.0)
+
+    def measure(self, work):
+        m = white_mask(work, self.rect, self.mask, self.thr)
+        self.white_px = m
+        self.white = int(cv2.countNonZero(m)) if m is not None else 0
+        self.pixels = self.white
+        self.need = self.threshold_area()
+        self.best_box = None
+        if m is not None and self.white:
+            bx, by, bw, bh = cv2.boundingRect(m)
+            self.best_box = (bx + self.rect[0], by + self.rect[1], bw, bh)
+        lit = self.need is not None and self.white >= self.need
+        self.score = min(1.0, self.white / self.need) if self.need else 0.0
+        if not lit and not self.base_learned:
+            self.history.append(self.white)  # 꺼짐 상태 면적으로 평소를 자동 갱신
+        return lit
+
+    def update(self, work, t):
+        ev = super().update(work, t)
+        if ev:
+            base = self.baseline() or 0.0
+            ev["type"] = "bright"
+            ev["detail"] = (ev["detail"].split(" / ")[0]
+                            + f" / 흰색 {self.white}px (평소 {base:.0f}px의 {self.white / max(1.0, base):.1f}배)")
+        return ev
 
 
 ENTRY_DIRS = {"right": (1.0, 0.0), "left": (-1.0, 0.0), "down": (0.0, 1.0), "up": (0.0, -1.0)}
@@ -757,7 +849,8 @@ class RuleEngine:
         valid = [z for z in zones if len(z.get("points", [])) >= 3]
         self.zone_rules = [ZoneRule(z, self.det_w, self.det_h, params) for z in valid if z.get("mode") == "motion"]
         self.entry_rules = [EntryRule(z, self.det_w, self.det_h, params) for z in valid if z.get("mode") == "entry"]
-        self.color_rules = [ColorRule(z, work_w, work_h, color_cfg or {}, params)
+        self.color_rules = [(BrightRule if z.get("mode") == "bright" else ColorRule)(
+                            z, work_w, work_h, color_cfg or {}, params)
                             for z in valid if z.get("mode", "color") not in ("motion", "entry")]
         self.line_rules = [LineRule(ln, self.det_w, self.det_h, params) for ln in lines]
 

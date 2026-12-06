@@ -6,7 +6,12 @@ from tkinter import colorchooser, filedialog, messagebox, ttk
 
 from ..capture import probe_devices
 from ..colorutil import DEFAULT_RED_HSV, hsv_to_bgr, hsv_to_hex, rgb_to_hsv
-from ..detector import entry_arrow
+import cv2
+import numpy as np
+from PIL import Image, ImageTk
+
+from .. import geometry as geo
+from ..detector import BRIGHT_DEFAULTS, auto_threshold, entry_arrow, white_mask
 from .entry_preview import EntryPreview
 from ..paths import resource
 
@@ -610,6 +615,207 @@ class EntryDialog(_Modal):
         self.destroy()
 
 
+# ---------------------------------------------------------------------- 흰색 면적 박스
+class BrightDialog(_Modal):
+    """흰색 면적 감지 설정: 기준값(이진화) + 평소 면적 + 몇 배 넓어지면 경보. 실시간 이진화 미리보기."""
+
+    PREV_W, PREV_H = 200, 150
+
+    def __init__(self, parent, zone, get_frame, get_size, new=False):
+        super().__init__(parent, ("흰색 면적 박스 만들기 - " if new else "흰색 면적 설정 - ") + zone.get("name", ""))
+        self.zone = dict(zone)
+        self.get_frame, self.get_size = get_frame, get_size
+        self.base_frac = zone.get("bright_base_frac")
+        light = zone.get("light_mode", "any")
+        self.v = {
+            "name": tk.StringVar(value=zone.get("name", "")),
+            "thr": tk.IntVar(value=int(zone.get("bright_thr", BRIGHT_DEFAULTS["bright_thr"]))),
+            "ratio": tk.DoubleVar(value=float(zone.get("bright_ratio", BRIGHT_DEFAULTS["bright_ratio"]))),
+            "add": tk.IntVar(value=int(zone.get("bright_add", BRIGHT_DEFAULTS["bright_add"]))),
+            "light": tk.StringVar(value=light),
+            "hold": tk.DoubleVar(value=float(zone.get("hold_sec", 0.2 if light == "any" else 0.5))),
+            "blink_count": tk.IntVar(value=int(zone.get("blink_count", 3))),
+            "blink_window": tk.DoubleVar(value=float(zone.get("blink_window", 4.0))),
+        }
+        self._photos = []
+        self._job = None
+        self._now = (0, None, None)  # (흰색 px, 박스 면적, 마지막 장면)
+        f = ttk.Frame(self, padding=14)
+        f.pack(fill="both", expand=True)
+        r = 0
+        if new:
+            ttk.Label(f, foreground="#0a5", justify="left", text=(
+                "박스를 그린 지금 장면을 '평소'로 학습했습니다.\n"
+                "불이 켜진 장면이었다면, 불이 꺼졌을 때 [지금 장면을 평소로 학습]을 다시 누르세요.")).grid(
+                row=r, column=0, columnspan=3, sticky="w", pady=(0, 8))
+            r += 1
+        ttk.Label(f, text="이름").grid(row=r, column=0, sticky="w", pady=3)
+        ttk.Entry(f, textvariable=self.v["name"], width=24).grid(row=r, column=1, columnspan=2, sticky="w")
+        r += 1
+        ttk.Label(f, text="밝기 기준값\n(이 값 이상 = 흰색)").grid(row=r, column=0, sticky="nw", pady=3)
+        box = ttk.Frame(f)
+        box.grid(row=r, column=1, columnspan=2, sticky="w")
+        ttk.Scale(box, from_=0, to=255, orient="horizontal", length=200, variable=self.v["thr"],
+                  command=lambda _v: self.v["thr"].set(int(round(float(self.v["thr"].get()))))).pack(side="left")
+        ttk.Spinbox(box, from_=0, to=255, increment=1, textvariable=self.v["thr"], width=5).pack(side="left", padx=6)
+        ttk.Button(box, text="자동", command=self._auto_thr).pack(side="left")
+        r += 1
+        ttk.Label(f, text="평소 흰색 면적").grid(row=r, column=0, sticky="w", pady=3)
+        box = ttk.Frame(f)
+        box.grid(row=r, column=1, columnspan=2, sticky="w")
+        self.lbl_base = ttk.Label(box, text="", width=16)
+        self.lbl_base.pack(side="left")
+        ttk.Button(box, text="지금 장면을 평소로 학습", command=self._learn_base).pack(side="left", padx=4)
+        ttk.Button(box, text="자동(최근 꺼진 상태)", command=self._auto_base).pack(side="left")
+        r += 1
+        ttk.Label(f, text="경보 조건", font=("", 10, "bold")).grid(row=r, column=0, sticky="w", pady=(8, 3))
+        box = ttk.Frame(f)
+        box.grid(row=r, column=1, columnspan=2, sticky="w", pady=(8, 3))
+        ttk.Label(box, text="평소의").pack(side="left")
+        ttk.Spinbox(box, from_=1.1, to=10, increment=0.1, textvariable=self.v["ratio"],
+                    width=5).pack(side="left", padx=3)
+        ttk.Label(box, text="배 이상, 그리고").pack(side="left")
+        ttk.Spinbox(box, from_=0, to=500, increment=1, textvariable=self.v["add"], width=5).pack(side="left", padx=3)
+        ttk.Label(box, text="픽셀 이상 넓어지면 '켜짐'").pack(side="left")
+        r += 1
+        box = ttk.Frame(f)
+        box.grid(row=r, column=1, columnspan=2, sticky="w")
+        for value, label in (("any", "켜지면"), ("steady", "계속 켜져 있으면(점등)"), ("blink", "깜빡이면(점멸)")):
+            ttk.Radiobutton(box, text=label, value=value, variable=self.v["light"]).pack(side="left", padx=(0, 6))
+        r += 1
+        box = ttk.Frame(f)
+        box.grid(row=r, column=1, columnspan=2, sticky="w")
+        ttk.Spinbox(box, from_=0.1, to=10, increment=0.1, textvariable=self.v["hold"], width=5).pack(side="left")
+        ttk.Label(box, text="초 이상 유지(켜지면·점등)   점멸:").pack(side="left", padx=(2, 4))
+        ttk.Spinbox(box, from_=0.5, to=30, increment=0.5, textvariable=self.v["blink_window"],
+                    width=5).pack(side="left")
+        ttk.Label(box, text="초 안에").pack(side="left", padx=2)
+        ttk.Spinbox(box, from_=2, to=20, increment=1, textvariable=self.v["blink_count"], width=4).pack(side="left")
+        ttk.Label(box, text="번").pack(side="left", padx=2)
+        r += 1
+        side = ttk.Frame(f)
+        side.grid(row=0, column=3, rowspan=12, sticky="n", padx=(16, 0))
+        ttk.Label(side, text="▶ 지금 화면 (왼쪽: 박스 안 확대 / 오른쪽: 이진화)", font=("", 10, "bold")).pack(anchor="w")
+        self.cv = tk.Canvas(side, width=self.PREV_W * 2 + 10, height=self.PREV_H, bg="#202020", highlightthickness=0)
+        self.cv.pack(pady=(4, 2))
+        self.lbl_now = tk.Label(side, text="", font=("", 12, "bold"), fg="#222", justify="left")
+        self.lbl_now.pack(anchor="w")
+        ttk.Label(side, foreground="#555", justify="left", text=(
+            "오른쪽 흰 점 = 기준값 이상(1), 검정 = 미만(0)\n"
+            "기준값을 움직여 평소에는 흰 점이 작고, 불이 켜지면 넓어지게 맞추세요.")).pack(anchor="w")
+        btns = ttk.Frame(f)
+        btns.grid(row=r, column=0, columnspan=4, sticky="e", pady=(12, 0))
+        ttk.Button(btns, text="저장", command=self.ok).pack(side="right", padx=4)
+        ttk.Button(btns, text="취소", command=self.cancel).pack(side="right")
+        self._tick()
+
+    # ----------------------------------------------------------------- 계산
+    def _num(self, key, cast, default):
+        try:
+            return cast(self.v[key].get())
+        except (tk.TclError, ValueError):
+            return default
+
+    def _rect_mask(self):
+        size = self.get_size()
+        if not size:
+            return None, None
+        ww, wh = size
+        pts = np.round(geo.to_px(self.zone["points"], ww, wh)).astype(np.int32)
+        x, y, w, h = cv2.boundingRect(pts)
+        x1, y1, x2, y2 = max(0, x), max(0, y), min(ww, x + w), min(wh, y + h)
+        if x2 <= x1 or y2 <= y1:
+            return None, None
+        mask = geo.poly_mask(self.zone["points"], ww, wh)[y1:y2, x1:x2]
+        return (x1, y1, x2, y2), mask
+
+    def _measure(self):
+        frame = self.get_frame()
+        rect, mask = self._rect_mask()
+        if frame is None or rect is None:
+            return None
+        thr = max(0, min(255, int(self._num("thr", float, 200))))
+        binary = white_mask(frame, rect, mask, thr)
+        x1, y1, x2, y2 = rect
+        return frame[y1:y2, x1:x2], binary, int(cv2.countNonZero(binary)), float(max(1, cv2.countNonZero(mask)))
+
+    def _auto_thr(self):
+        frame = self.get_frame()
+        rect, mask = self._rect_mask()
+        if frame is not None and rect is not None:
+            self.v["thr"].set(auto_threshold(frame, rect, mask))
+
+    def _learn_base(self):
+        m = self._measure()
+        if m is not None:
+            self.base_frac = round(m[2] / m[3], 6)
+
+    def _auto_base(self):
+        self.base_frac = None
+
+    def _tick(self):
+        try:
+            self._draw()
+        except tk.TclError:
+            return
+        self._job = self.after(150, self._tick)
+
+    def _draw(self):
+        m = self._measure()
+        if m is None:
+            self.lbl_now.configure(text="영상이 들어오면 미리보기가 나옵니다", fg="#555")
+            return
+        crop, binary, white, area = m
+        base = self.base_frac * area if self.base_frac is not None else None
+        ratio = max(1.0, self._num("ratio", float, 1.5))
+        add = max(0, self._num("add", int, 3))
+        self.lbl_base.configure(text=f"{base:.0f}픽셀" if base is not None else "자동(꺼진 상태 평균)")
+        if base is None:
+            self.lbl_now.configure(text=f"지금 흰색 {white}픽셀   (평소: 감시 중 자동으로 잼)", fg="#222")
+        else:
+            need = max(base * ratio, base + add, 1.0)
+            on = white >= need
+            self.lbl_now.configure(
+                text=f"지금 흰색 {white}픽셀 · 평소 {base:.0f} · 기준 {need:.0f} 이상\n→ " + ("켜짐 (경보 조건)" if on else "꺼짐(평소)"),
+                fg="#c00" if on else "#0a5")
+        h, w = crop.shape[:2]
+        scale = min(self.PREV_W / w, self.PREV_H / h)
+        size = (max(1, int(w * scale)), max(1, int(h * scale)))
+        left = cv2.cvtColor(cv2.resize(crop, size, interpolation=cv2.INTER_NEAREST), cv2.COLOR_BGR2RGB)
+        right = cv2.resize(binary, size, interpolation=cv2.INTER_NEAREST)
+        self._photos = [ImageTk.PhotoImage(Image.fromarray(left)), ImageTk.PhotoImage(Image.fromarray(right))]
+        c = self.cv
+        c.delete("all")
+        c.create_image(0, 0, anchor="nw", image=self._photos[0])
+        c.create_image(self.PREV_W + 10, 0, anchor="nw", image=self._photos[1])
+
+    def destroy(self):
+        if self._job is not None:
+            try:
+                self.after_cancel(self._job)
+            except tk.TclError:
+                pass
+            self._job = None
+        super().destroy()
+
+    def ok(self):
+        z = self.zone
+        z["name"] = self.v["name"].get().strip() or z.get("name", "")
+        z["bright_thr"] = max(0, min(255, int(self._num("thr", float, 200))))
+        z["bright_ratio"] = round(max(1.0, min(10.0, self._num("ratio", float, 1.5))), 2)
+        z["bright_add"] = max(0, min(500, self._num("add", int, 3)))
+        if self.base_frac is None:
+            z.pop("bright_base_frac", None)
+        else:
+            z["bright_base_frac"] = self.base_frac
+        z["light_mode"] = self.v["light"].get() if self.v["light"].get() in ("any", "steady", "blink") else "any"
+        z["hold_sec"] = round(max(0.1, self._num("hold", float, 0.2)), 2)
+        z["blink_count"] = max(2, self._num("blink_count", int, 3))
+        z["blink_window"] = round(max(0.5, self._num("blink_window", float, 4.0)), 1)
+        self.result = z
+        self.destroy()
+
+
 # ---------------------------------------------------------------------- 경보 조건(조합 규칙)
 LINE_CHOICES = [("", "사용 안 함"), ("alarm", "꼬리물기·역방향"), ("pass", "통과(모든 통과)")]
 
@@ -647,7 +853,10 @@ class RuleEditor(_Modal):
         for z in cfg.get("zones", []):
             var = tk.BooleanVar(value=("zones", z["id"]) in members)
             self.zone_vars[z["id"]] = var
-            if z.get("mode") == "entry":
+            if z.get("mode") == "bright":
+                kind = f"흰색 면적·{modes.get(z.get('light_mode', 'any'), '')}"
+                mark = "□"
+            elif z.get("mode") == "entry":
                 arrow = entry_arrow(z)
                 kind = f"연속 입장 {arrow} {z.get('min_people', 2)}명/{z.get('window_sec', 1.3):g}초"
                 mark = "▣"

@@ -20,6 +20,7 @@ from .recorder import ClipRecorder, ContinuousRecorder, StorageJanitor, records_
 
 SPOKEN = {
     "color": "빨간불 경고등",
+    "bright": "경광등 흰색 면적",
     "zone": "금지구역 침입",
     "tailgate": "꼬리물기",
     "reverse": "역방향 통과",
@@ -379,12 +380,12 @@ class Monitor:
         confirmed = []
         if not self.armed:
             for ev in events:
-                if ev["type"] == "color":
+                if ev["type"] in ("color", "bright"):
                     ev["_rule_obj"].silence(t)
         else:
             for ev in events:
                 rule = ev.pop("_rule_obj")
-                if ev["type"] in ("color", "entry"):
+                if ev["type"] in ("color", "entry", "bright"):
                     rule.accept(t)
                 elif ev["type"] == "zone":
                     if self.person is not None and self.person.available:

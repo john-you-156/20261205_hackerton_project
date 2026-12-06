@@ -135,6 +135,9 @@ def draw_rois(frame, zones, lines, rules=None, now=None, color_cfg=None):
         if z.get("mode") == "entry":
             draw_entry(frame, z, pts, entry_state.get(z["id"]), now)
             continue
+        if z.get("mode") == "bright":
+            draw_bright(frame, z, pts, color_state.get(z["id"]), now)
+            continue
         if z.get("mode", "color") == "motion":
             rule = zone_state.get(z["id"])
             alert = rule is not None and rule.alert_until > now
@@ -256,6 +259,34 @@ def draw_entry(frame, zone, pts, rule, now):
         label += f" · 기준 {rule.min_people}명/{rule.window:g}초"
     top = pts[np.argmin(pts[:, 1])]
     TEXT.put(frame, label, (top[0], top[1] - 4), 14, WHITE, (20, 90, 170) if not alert else RED, anchor="lb")
+
+
+CYAN = (255, 220, 0)
+
+
+def draw_bright(frame, zone, pts, rule, now):
+    """흰색 면적 박스: 이진화로 흰색으로 센 점을 하늘색(켜지면 노랑)으로 칠하고 면적·평소·기준 표시."""
+    lit = rule is not None and rule.lit
+    alert = rule is not None and rule.alert_until > now
+    color = RED if alert else ((0, 230, 255) if lit else CYAN)
+    if rule is not None and rule.white_px is not None:
+        x1, y1, x2, y2 = rule.rect
+        roi = frame[y1:y2, x1:x2]
+        if roi.shape[:2] == rule.white_px.shape[:2]:
+            roi[rule.white_px > 0] = (0, 230, 255) if lit else CYAN
+    cv2.polylines(frame, [pts], True, color, 3 if (lit or alert) else 2, cv2.LINE_AA)
+    label = (zone.get("name") or f"흰색 {zone['id']}") + " [흰색 면적]"
+    if rule is not None:
+        base = rule.baseline()
+        if base is None:
+            label += f" {rule.white}px · 평소 면적 재는 중…"
+        else:
+            label += f" {rule.white}px / 평소 {base:.0f} → 기준 {rule.threshold_area():.0f}"
+        label += " ON" if lit else ""
+        if rule.light_mode != "any":
+            label += f"  {rule.state_text}"
+    top = pts[np.argmin(pts[:, 1])]
+    TEXT.put(frame, label, (top[0], top[1] - 4), 14, BLACK if not alert else WHITE, color, anchor="lb")
 
 
 def draw_status(frame, station, armed, fps, extra="", alarm=False, now=None):
