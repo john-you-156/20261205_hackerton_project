@@ -298,6 +298,11 @@ def cycle(force=False):
             return False
         _c, diff = run(["git", "diff", "--name-only", head, "HEAD", "--", "tools/auto_build.py"], 30)
         changed_self = bool(diff.strip())
+        _c, names = run(["git", "diff", "--name-only", head, "HEAD"], 30)
+        files = [n.strip() for n in names.splitlines() if n.strip()]
+        if files and all(n.lower().endswith(".md") for n in files) and not force:
+            log("문서(.md)만 바뀜 → 빌드 생략")  # HANDOFF.md 등 인계 문서 갱신은 앱에 영향 없음
+            return changed_self
     _c, short = run(["git", "rev-parse", "--short", "HEAD"], 30)
     _c, subject = run(["git", "log", "-1", "--format=%s", "HEAD"], 30)
     t0 = time.time()
