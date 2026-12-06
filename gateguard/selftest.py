@@ -6,8 +6,11 @@
      → 주황 옷 승객이 박스를 지나가도 오경보 없이 경고등만 잡아야 통과
      (1·2 는 빨간불 2회)
   3) 불빛 조건      : 1번 박스 '점멸', 2번 박스 '점등(0.5초)' → 깜빡이는 경고등이므로 1번만 경보
-  4) 조합 규칙      : AND(1번+2번 경고등, 6초), OR(1번 또는 3번 경고등) 는 경보 /
-                      AND(1번+2번, 3초)·AND(3번 포함) 은 경보 없음
+  4) 조합 규칙      : AND(1번+2번 경고등, 6초), OR(1번 또는 3번 경고등),
+                      OR(2번 통로 연속입장 또는 3번 경고등) 는 경보 /
+                      AND(1번+2번, 3초)·AND(3번 포함)·AND(1번 경고등+1번 통로 연속입장) 은 경보 없음
+  5) 연속 입장 박스 : 2번 통로 두 사람(0.75초 간격) → 경보 / 반대 방향 박스·0.5초 기준 박스·
+                      1번 통로(11초 간격) → 경보 없음, 입장 인원 수도 확인
 """
 import os
 import queue
@@ -17,6 +20,9 @@ import time
 
 import cv2
 import numpy as np
+
+
+_LAST_COUNTS = {}
 
 
 def _frame_at(video, t, fps):
@@ -68,6 +74,9 @@ def _run(cfg, video):
         print(f"  [{ev['t'] - t_start:5.1f}s] {ev['kind']:<22} {ev['name']:<12} {ev.get('detail', '')}")
     for rule in mon.rules.line_rules:
         print(f"  {rule.name}: A→B {rule.counts['AtoB']}회, B→A {rule.counts['BtoA']}회")
+    for rule in mon.rules.entry_rules:
+        print(f"  {rule.name}: 입장 {rule.counts['in']}명, 나감 {rule.counts['out']}명")
+    _LAST_COUNTS["entry"] = {r.id: dict(r.counts) for r in mon.rules.entry_rules}
     clips = [e["clip"] for e in events if e.get("clip")]
     saved = [c for c in clips if os.path.exists(c)]
     print(f"  스냅샷 {sum(1 for e in events if e.get('snapshot'))}개, 이벤트 영상 {len(saved)}/{len(clips)}개 저장"
@@ -148,12 +157,13 @@ def run_selftest(video=None, keep=False):
     passes.append(("2) 학습 판정 (통로까지 덮는 큰 박스 + 켜짐/정상 학습)", cfg2))
 
     passes = [(title, cfg, sorted(demo.EXPECTED)) for title, cfg in passes]
+    passes[1] = (passes[1][0], passes[1][1], ["color", "color"])  # 학습 판정은 경고등 박스만
 
     cfg3 = base_cfg("config_light.json")
     demo.apply_preset(cfg3)
     cfg3["zones"][0].update(light_mode="blink", blink_count=3, blink_window=4)
     cfg3["zones"][1].update(light_mode="steady", hold_sec=0.5)
-    passes.append(("3) 불빛 조건 (1번 점멸 / 2번 점등 0.5초)", cfg3, ["color"]))
+    passes.append(("3) 불빛 조건 (1번 점멸 / 2번 점등 0.5초)", cfg3, ["color", "entry"]))
 
     cfg4 = base_cfg("config_rules.json")
     demo.apply_preset(cfg4)
@@ -163,15 +173,41 @@ def run_selftest(video=None, keep=False):
         {"id": 4, "name": "R4 경고등1+2 짧게", "logic": "and", "window_sec": 3, "members": [z(1), z(2)]},
         {"id": 5, "name": "R5 경고등3 포함", "logic": "and", "window_sec": 10, "members": [z(3), z(1)]},
         {"id": 6, "name": "R6 경고등1 또는 3", "logic": "or", "members": [z(1), z(3)]},
+        {"id": 7, "name": "R7 경고등1+1번통로 연속입장", "logic": "and", "window_sec": 5, "members": [z(1), z(4)]},
+        {"id": 8, "name": "R8 2번통로 연속입장 또는 경고등3", "logic": "or", "members": [z(5), z(3)]},
     ]}
-    passes.append(("4) 조합 규칙 (AND/OR)", cfg4, ["R3 경고등1+2", "R6 경고등1 또는 3"]))
+    passes.append(("4) 조합 규칙 (AND/OR)", cfg4,
+                   ["R3 경고등1+2", "R6 경고등1 또는 3", "R8 2번통로 연속입장 또는 경고등3"]))
+
+    cfg5 = base_cfg("config_entry.json")
+    demo.apply_preset(cfg5)
+    lane2 = demo.DEMO_ENTRIES[1]["points"]
+    lane1 = demo.DEMO_ENTRIES[0]["points"]
+    cfg5["zones"] = [
+        {"id": 1, "name": "2번통로 →", "mode": "entry", "direction": "right", "min_people": 2, "window_sec": 1.3,
+         "points": lane2},
+        {"id": 2, "name": "2번통로 ←(반대)", "mode": "entry", "direction": "left", "min_people": 2, "window_sec": 1.3,
+         "points": lane2},
+        {"id": 3, "name": "2번통로 0.5초", "mode": "entry", "direction": "right", "min_people": 2, "window_sec": 0.5,
+         "points": lane2},
+        {"id": 4, "name": "1번통로 →", "mode": "entry", "direction": "right", "min_people": 2, "window_sec": 1.3,
+         "points": lane1},
+    ]
+    passes.append(("5) 연속 입장 박스", cfg5, ["entry"], {1: (3, 0), 2: (0, 3), 3: (3, 0), 4: (2, 0)}))
 
     result = 0
-    for title, cfg, expected in passes:
+    for title, cfg, expected, *extra in passes:
         print(f"\n[{title}]")
         evs = _run(cfg, video)
         got = sorted(e["name"] if e["type"] == "combo" else e["type"] for e in evs)
-        if got == sorted(expected):
+        ok = got == sorted(expected)
+        if extra and ok:
+            counts = _LAST_COUNTS.get("entry", {})
+            want = {rid: {"in": i, "out": o} for rid, (i, o) in extra[0].items()}
+            if counts != want:
+                print(f"  입장 인원 기대 {want}, 실제 {counts}")
+                ok = False
+        if ok:
             print(f"  → 통과 ✅ (기대한 경보 {len(expected)}개, 오경보 없음)")
         else:
             print(f"  → 확인 필요 ❌  기대 {sorted(expected)}, 실제 {got}")

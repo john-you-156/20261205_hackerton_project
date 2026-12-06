@@ -9,6 +9,8 @@
                     - 같은 방향 통과가 짧은 간격으로 두 번 → '꼬리물기 의심'
                     - (선택) 허용하지 않은 방향으로 통과 → '역방향 통과'
 3) (선택) 움직임 ROI : ROI 감지 방식을 '움직임'으로 바꾸면 사람이 들어가면 안 되는 곳의 침입 감지.
+4) 연속 입장 박스    : 통로 위 박스 + 들어가는 방향. 정해진 시간 안에 정해진 인원 이상 들어가면
+                    '연속 입장(꼬리물기 의심)'. (EntryRule)
 
 움직임은 배경차분(MOG2)으로 구한다. CPU 가 약한 L540 에서도 돌도록 판정은 축소 영상에서 한다.
 """
@@ -31,6 +33,7 @@ EVENT_KINDS = {
     "signal": "영상 신호 끊김",
     "combo": "조합 조건 경보",
     "pass": "통과",
+    "entry": "연속 입장 (꼬리물기 의심)",
 }
 
 
@@ -328,6 +331,192 @@ class ColorRule:
         pass
 
 
+ENTRY_DIRS = {"right": (1.0, 0.0), "left": (-1.0, 0.0), "down": (0.0, 1.0), "up": (0.0, -1.0)}
+ENTRY_DIR_LABELS = {"right": "→ 오른쪽으로", "left": "← 왼쪽으로", "down": "↓ 아래로", "up": "↑ 위로"}
+
+
+def guess_entry_dir(points):
+    """박스 모양으로 들어가는 방향 추정: 가로로 길면 →, 세로로 길면 ↓."""
+    xs = [p[0] for p in points]
+    ys = [p[1] for p in points]
+    return "right" if (max(xs) - min(xs)) >= (max(ys) - min(ys)) else "down"
+
+
+class _Track:
+    __slots__ = ("pos", "s", "min_s", "max_s", "last_t", "counted", "max_len", "split")
+
+    def __init__(self, pos, s, t, length):
+        self.pos = pos
+        self.s = s
+        self.min_s = s
+        self.max_s = s
+        self.last_t = t
+        self.counted = None  # None / "in" / "out"
+        self.max_len = length
+        self.split = False
+
+
+class EntryRule:
+    """연속 입장 박스: 통로 위 박스 + 들어가는 방향.
+
+    박스 안 움직임 덩어리(사람)를 따라가다가, 박스 가운데를 화살표 방향으로 넘어가면 '1명 입장'.
+    정해진 시간(window_sec) 안에 정해진 인원(min_people) 이상 들어가면 '연속 입장' 경보.
+    반대 방향으로 넘어가는 사람은 '나감'으로만 센다.
+    두 사람이 바짝 붙어 한 덩어리로 보이면: 지금까지 지나간 사람들의 보통 길이(진행 방향)보다
+    SPLIT_RATIO 배 이상 긴 덩어리를 2명으로 본다(5명 이상 지나간 뒤부터, 끌 수 있음).
+    """
+
+    HYST = 0.15       # 가운데선 앞뒤 여유(박스 길이 절반 대비) — 선 위에서 흔들리는 것은 세지 않음
+    LOST_SEC = 0.7    # 이 시간 동안 안 보이면 사라진 사람
+    MIN_GAP = 0.25    # 한 박스에서 이보다 짧은 간격의 입장은 같은 사람(몸이 갈라져 보인 것)
+    SPLIT_RATIO = 1.7  # 보통 1명 길이의 이 배 이상인 덩어리 = 붙어서 들어온 2명
+    SPLIT_MIN_SAMPLES = 5
+
+    def __init__(self, zone, det_w, det_h, params):
+        self.zone = zone
+        self.id = zone["id"]
+        self.name = zone.get("name") or f"연속입장 {self.id}"
+        self.direction = zone.get("direction") if zone.get("direction") in ENTRY_DIRS else guess_entry_dir(
+            zone["points"])
+        self.d = np.array(ENTRY_DIRS[self.direction], np.float32)
+        self.min_people = max(2, int(zone.get("min_people", 2)))
+        self.window = max(0.2, float(zone.get("window_sec", params.get("tailgate_sec", 1.3))))
+        self.cooldown = float(params["cooldown_sec"])
+        pts = np.round(geo.to_px(zone["points"], det_w, det_h)).astype(np.int32)
+        x, y, w, h = cv2.boundingRect(pts)
+        x1, y1 = max(0, x), max(0, y)
+        x2, y2 = min(det_w, x + w), min(det_h, y + h)
+        self.rect = (x1, y1, x2, y2)
+        self.scale = (det_w, det_h)
+        full = geo.poly_mask(zone["points"], det_w, det_h)
+        self.mask = full[y1:y2, x1:x2]
+        self.area = float(cv2.countNonZero(self.mask)) if self.mask.size else 0.0
+        self.center = np.array([(x1 + x2) / 2.0, (y1 + y2) / 2.0], np.float32)
+        self.half = max(1.0, (abs(self.d[0]) * (x2 - x1) + abs(self.d[1]) * (y2 - y1)) / 2.0)
+        frac = float(params.get("entry_min_blob", 0.03))
+        self.min_blob = max(12.0, self.area * frac)
+        self.match_dist = max(12.0, self.half * 0.9)
+        self.tracks = []
+        self.blobs = []  # 화면 표시용 (det 좌표 중심)
+        self.entries = collections.deque()
+        self.counts = {"in": 0, "out": 0}
+        self.last_entry = -1e9
+        self.last_gap = None
+        self.last_fire = -1e9
+        self.alert_until = 0.0
+        self.recent = 0  # 최근 window_sec 안 입장 수
+        self.split_on = bool(zone.get("split_merged", True))
+        self.lengths = collections.deque(maxlen=40)  # 1명으로 지나간 덩어리 길이(보통 길이 학습)
+        self.last_detail = ""
+
+    @property
+    def person_len(self):
+        if len(self.lengths) < self.SPLIT_MIN_SAMPLES:
+            return None
+        return float(np.median(self.lengths))
+
+    def _find_blobs(self, fg):
+        x1, y1, x2, y2 = self.rect
+        if self.area <= 0 or x2 <= x1 or y2 <= y1:
+            return []
+        roi = cv2.bitwise_and(fg[y1:y2, x1:x2], self.mask)
+        n, _lab, stats, cents = cv2.connectedComponentsWithStats(roi, connectivity=8)
+        out = []
+        along = cv2.CC_STAT_WIDTH if abs(self.d[0]) > 0 else cv2.CC_STAT_HEIGHT
+        for i in range(1, n):
+            if stats[i, cv2.CC_STAT_AREA] >= self.min_blob:
+                out.append((np.array([cents[i][0] + x1, cents[i][1] + y1], np.float32), float(stats[i, along])))
+        return out
+
+    def _s(self, pos):
+        return float(np.dot(pos - self.center, self.d)) / self.half
+
+    def _enter(self, t, note=""):
+        self.counts["in"] += 1
+        if self.last_entry > -1e8:
+            self.last_gap = t - self.last_entry
+        self.last_entry = t
+        self.entries.append(t)
+        if note:
+            self.last_detail = note
+
+    def update(self, fg, t):
+        found = self._find_blobs(fg)
+        blobs = [b for b, _len in found]
+        self.blobs = blobs
+        # 가까운 것끼리 짝짓기(이미 있는 사람 ↔ 이번 덩어리)
+        pairs = sorted(
+            ((float(np.linalg.norm(tr.pos - b)), ti, bi)
+             for ti, tr in enumerate(self.tracks) for bi, b in enumerate(blobs)),
+            key=lambda p: p[0])
+        used_t, used_b = set(), set()
+        for dist, ti, bi in pairs:
+            if dist > self.match_dist or ti in used_t or bi in used_b:
+                continue
+            used_t.add(ti)
+            used_b.add(bi)
+            tr = self.tracks[ti]
+            tr.pos = blobs[bi]
+            tr.s = self._s(tr.pos)
+            tr.min_s = min(tr.min_s, tr.s)
+            tr.max_s = max(tr.max_s, tr.s)
+            tr.max_len = max(tr.max_len, found[bi][1])
+            tr.last_t = t
+        for bi, (b, length) in enumerate(found):
+            if bi not in used_b:
+                self.tracks.append(_Track(b, self._s(b), t, length))
+        alive = []
+        for tr in self.tracks:
+            if t - tr.last_t <= self.LOST_SEC:
+                alive.append(tr)
+            elif tr.counted == "in" and not tr.split:
+                self.lengths.append(tr.max_len)  # 1명으로 지나간 덩어리 → 보통 길이 학습
+        self.tracks = alive
+
+        entered = 0
+        self.last_detail = ""
+        plen = self.person_len if self.split_on else None
+        for tr in self.tracks:
+            if tr.counted is None:
+                if tr.min_s <= -self.HYST and tr.s >= self.HYST:
+                    tr.counted = "in"
+                    if t - self.last_entry >= self.MIN_GAP:
+                        entered += 1
+                        self._enter(t)
+                elif tr.max_s >= self.HYST and tr.s <= -self.HYST:
+                    tr.counted = "out"
+                    self.counts["out"] += 1
+            if tr.counted == "in" and not tr.split and plen and tr.max_len >= plen * self.SPLIT_RATIO:
+                tr.split = True  # 바짝 붙은 두 사람이 한 덩어리로 보인 것
+                entered += 1
+                self._enter(t, f"붙어서 한 덩어리로 입장(보통 1명 길이의 {tr.max_len / plen:.1f}배)")
+        event = None
+        while self.entries and t - self.entries[0] > self.window:
+            self.entries.popleft()
+        self.recent = len(self.entries)
+        if entered and self.recent >= self.min_people and t - self.last_fire >= self.cooldown:
+            span = self.entries[-1] - self.entries[-self.min_people]
+            how = self.last_detail or f"{span:.2f}초 사이 연속 입장"
+            event = {
+                "type": "entry",
+                "rule": "entry",
+                "rule_id": self.id,
+                "name": self.name,
+                "detail": f"{ENTRY_DIR_LABELS[self.direction].split()[0]} {self.recent}명, {how}"
+                          f" (기준 {self.min_people}명/{self.window:g}초)",
+                "needs_ai": False,
+            }
+        return event
+
+    def accept(self, t):
+        self.last_fire = t
+        self.alert_until = t + 3.0
+        self.entries.clear()  # 같은 무리로 다시 경보하지 않게
+
+    def reject(self, _t):
+        pass
+
+
 class _Band:
     def __init__(self, mask, on_thr, gap_merge):
         self.mask = mask
@@ -514,8 +703,9 @@ class RuleEngine:
         work_w, work_h = work_size or (self.det_w * 2, self.det_h * 2)
         valid = [z for z in zones if len(z.get("points", [])) >= 3]
         self.zone_rules = [ZoneRule(z, self.det_w, self.det_h, params) for z in valid if z.get("mode") == "motion"]
+        self.entry_rules = [EntryRule(z, self.det_w, self.det_h, params) for z in valid if z.get("mode") == "entry"]
         self.color_rules = [ColorRule(z, work_w, work_h, color_cfg or {}, params)
-                            for z in valid if z.get("mode", "color") != "motion"]
+                            for z in valid if z.get("mode", "color") not in ("motion", "entry")]
         self.line_rules = [LineRule(ln, self.det_w, self.det_h, params) for ln in lines]
 
     def update(self, fg, t=None, work=None):
@@ -527,6 +717,11 @@ class RuleEngine:
                 if ev:
                     ev["_rule_obj"] = rule
                     out.append(ev)
+        for rule in self.entry_rules:
+            ev = rule.update(fg, t)
+            if ev:
+                ev["_rule_obj"] = rule
+                out.append(ev)
         for rule in self.zone_rules:
             ev = rule.update(fg, t)
             if ev:

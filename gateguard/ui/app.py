@@ -21,7 +21,8 @@ from ..config import Config
 from ..paths import base_dir, data_dir
 from ..pipeline import Monitor
 from ..combine import prune_members
-from .dialogs import AlarmRulesDialog, SettingsDialog, SourceDialog, ZoneDialog
+from ..detector import guess_entry_dir
+from .dialogs import AlarmRulesDialog, EntryDialog, SettingsDialog, SourceDialog, ZoneDialog
 from .player import EventPlayer, FileClipSource, LiveClipSource
 from .playbar import PlaybackBar
 from .telegram_dialog import TelegramDialog
@@ -30,7 +31,7 @@ DARK = "#1f2430"
 BTN = {"bg": "#2f3646", "fg": "white", "activebackground": "#465066", "activeforeground": "white",
        "relief": "flat", "bd": 0, "padx": 10, "pady": 6, "cursor": "hand2"}
 
-TWO_POINT = ("line", "rect", "learn", "pick")
+TWO_POINT = ("line", "rect", "learn", "pick", "entry")
 
 HINTS = {
     "view": "ROI 위에서 마우스 오른쪽 클릭 → 이름 변경 / 색상 추출 / 삭제   |   Space: 알람 해제",
@@ -38,6 +39,8 @@ HINTS = {
     "learn": "켜짐 학습: 경고등이 켜진 장면에서 불빛을 드래그로 조금 넉넉히 감싸세요. 순간이면 먼저 '화면 정지'. "
              "박스가 없으면 자동으로 만들어집니다 (Esc 취소)",
     "pick": "색상 범위 추출(학습 안 된 박스용 기본 색): 불빛 부분을 드래그로 감싸세요 (Esc 취소)",
+    "entry": "연속 입장 박스: 게이트 통로(사람이 지나가는 길)를 덮도록 드래그하세요. 통로 하나에 박스 하나. "
+             "다 그리면 들어가는 방향을 고릅니다 (Esc 취소)",
     "line": "통과선: 통로를 가로질러 드래그(또는 두 점 클릭). A쪽→B쪽이 통과 방향 기준이 됩니다 (Esc 취소)",
     "calib": "화면 보정: CCTV 화면(또는 분할화면 한 칸)의 네 모서리를 클릭 (Esc 취소)",
 }
@@ -139,6 +142,7 @@ class GateGuardApp:
         self.btn_rect = button("■ 빨간불 ROI 박스", lambda: self.toggle_mode("rect"), fg="#ff8a8a")
         self.btn_learn = button("◎ 켜짐 학습", lambda: self.toggle_mode("learn"), fg="#9fe0ff")
         button("○ 정상 상태 학습", lambda: self.learn_off(None), fg="#9fe0ff")
+        self.btn_entry = button("▣ 연속 입장 박스", lambda: self.toggle_mode("entry"), fg="#ffb86b")
         if self.lines_on:
             button("━ 통과선(꼬리물기)", lambda: self.set_mode("line"), fg="#ffd84d")
         button("ROI 전체 삭제", self.clear_rois)
@@ -193,12 +197,10 @@ class GateGuardApp:
         st.pack(fill="x")
         self.lbl_status = ttk.Label(st, text="", justify="left")
         self.lbl_status.pack(anchor="w")
-        self.lbl_counts = None
-        if self.lines_on:
-            cnt = ttk.LabelFrame(side, text="통과 집계", padding=6)
-            cnt.pack(fill="x", pady=(6, 0))
-            self.lbl_counts = ttk.Label(cnt, text="통과선 없음", justify="left")
-            self.lbl_counts.pack(anchor="w")
+        cnt = ttk.LabelFrame(side, text="입장 집계 (연속 입장 박스)", padding=6)
+        cnt.pack(fill="x", pady=(6, 0))
+        self.lbl_counts = ttk.Label(cnt, text="연속 입장 박스 없음", justify="left")
+        self.lbl_counts.pack(anchor="w")
 
         evf = ttk.LabelFrame(side, text="경보 이벤트 (더블클릭: 영상 재생)", padding=6)
         evf.pack(fill="both", expand=True, pady=(6, 0))
@@ -287,7 +289,8 @@ class GateGuardApp:
     def toggle_arm(self):
         if not self.monitor.armed:
             if not self.config["zones"] and not (self.lines_on and self.config["lines"]):
-                messagebox.showinfo("감시 시작", "먼저 '빨간불 ROI 박스'를 하나 이상 그려 주세요.", parent=self.root)
+                messagebox.showinfo("감시 시작", "먼저 '빨간불 ROI 박스'나 '연속 입장 박스'를 하나 이상 그려 주세요.",
+                                    parent=self.root)
                 return
             if not self.monitor.notifier.enabled:
                 self.log("휴대폰 전송이 꺼져 있습니다. (설정 → 휴대폰 전송)")
@@ -347,9 +350,9 @@ class GateGuardApp:
     def _refresh_mode_buttons(self):
         """지금 어떤 설정을 하는 중인지 해당 버튼을 노랗게 표시."""
         active = {"bg": "#f5c518", "fg": "black", "activebackground": "#ffd84d", "activeforeground": "black"}
-        normal_fg = {"rect": "#ff8a8a", "learn": "#9fe0ff", "calib": "white"}
+        normal_fg = {"rect": "#ff8a8a", "learn": "#9fe0ff", "calib": "white", "entry": "#ffb86b"}
         buttons = {"rect": getattr(self, "btn_rect", None), "learn": getattr(self, "btn_learn", None),
-                   "calib": getattr(self, "calib_btn", None)}
+                   "calib": getattr(self, "calib_btn", None), "entry": getattr(self, "btn_entry", None)}
         for mode, btn in buttons.items():
             if btn is None:
                 continue
@@ -407,7 +410,8 @@ class GateGuardApp:
     def clear_rois(self):
         if not (self.config["zones"] or self.config["lines"]):
             return
-        if messagebox.askyesno("ROI 삭제", "빨간불 박스·통과선을 모두 지울까요?\n(이 ROI 를 쓰는 경보 규칙도 정리됩니다)",
+        if messagebox.askyesno("ROI 삭제", "빨간불 박스·연속 입장 박스를 모두 지울까요?\n"
+                               "(이 ROI 를 쓰는 경보 규칙도 정리됩니다)",
                                parent=self.root):
             self.config["zones"] = []
             self.config["lines"] = []
@@ -480,8 +484,8 @@ class GateGuardApp:
             p1 = self.draft[0]
             if abs(p2[0] - p1[0]) * w * s < 4 or abs(p2[1] - p1[1]) * h * s < 4:
                 return
-        {"rect": self._finish_rect, "learn": self._finish_learn, "pick": self._finish_pick}.get(
-            self.mode, self._finish_line)(p2)
+        {"rect": self._finish_rect, "learn": self._finish_learn, "pick": self._finish_pick,
+         "entry": self._finish_entry}.get(self.mode, self._finish_line)(p2)
 
     def _finish_rect(self, p2):
         p1 = self.draft[0]
@@ -499,6 +503,45 @@ class GateGuardApp:
         self.monitor.rois_changed()
         self.log(f"빨간불 ROI {zid} 추가 (현장 불빛 색은 '색상 추출'로 맞추세요)")
         self.cancel_draw()
+
+    def _finish_entry(self, p2):
+        p1 = self.draft[0]
+        if self.view:
+            s, _ox, _oy, w, h = self.view
+            if abs(p2[0] - p1[0]) * w * s < 20 or abs(p2[1] - p1[1]) * h * s < 20:
+                return  # 너무 작음(클릭 실수)
+        x1, y1, x2, y2 = self._norm_rect(p1, p2)
+        zid = self.config.next_id("zones")
+        n = sum(1 for z in self.config["zones"] if z.get("mode") == "entry") + 1
+        pts = [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]
+        zone = {"id": zid, "name": f"{n}번 통로 연속입장", "mode": "entry", "points": pts,
+                "direction": guess_entry_dir(pts), "min_people": 2,
+                "window_sec": float(self.config["detect"].get("tailgate_sec", 1.3)), "split_merged": True}
+        self.cancel_draw()
+        res = EntryDialog(self.root, zone, new=True).show()
+        if res:
+            zone = res
+        self.config["zones"] = self.config["zones"] + [zone]
+        self.config["alarm_logic"] = prune_members(self.config.data)
+        self.config.save()
+        self.monitor.rois_changed()
+        self.log(f"{zone['name']} 추가: {self._entry_text(zone)}  (박스를 오른쪽 클릭하면 다시 설정)")
+
+    @staticmethod
+    def _entry_text(zone):
+        arrow = {"right": "→", "left": "←", "down": "↓", "up": "↑"}.get(zone.get("direction"), "→")
+        return (f"들어가는 방향 {arrow}, {zone.get('window_sec', 1.3):g}초 안 "
+                f"{zone.get('min_people', 2)}명 이상이면 경보")
+
+    def edit_entry(self, rid):
+        zone = next((z for z in self.config["zones"] if z["id"] == rid), None)
+        if zone is None:
+            return
+        res = EntryDialog(self.root, zone).show()
+        if not res:
+            return
+        self._update_item("zones", rid, lambda it: it.update(res))
+        self.log(f"{res['name']}: {self._entry_text(res)}")
 
     # ------------------------------------------------------------------ 색상·학습
     def _target_hsv(self):
@@ -733,8 +776,8 @@ class GateGuardApp:
             return
         pts = [self._to_canvas(p) for p in self.draft]
         color = {"rect": "#ff4d4d", "line": "#ffd84d", "calib": "#33dd66", "learn": "#5ad1ff",
-                 "pick": "#ffffff"}.get(self.mode, "white")
-        if self.mode in ("rect", "learn", "pick"):
+                 "pick": "#ffffff", "entry": "#ff9b3d"}.get(self.mode, "white")
+        if self.mode in ("rect", "learn", "pick", "entry"):
             if self.mouse:
                 (x1, y1), (x2, y2) = pts[0], self.mouse
                 c.create_rectangle(x1, y1, x2, y2, outline=color, width=2, dash=(6, 3), tags="draft")
@@ -757,10 +800,13 @@ class GateGuardApp:
             b = self._to_canvas(ln["p2"])
             if geo.dist_point_segment((x, y), a, b) <= 10:
                 return ("lines", ln["id"])
-        for z in reversed(self.config["zones"]):
+        hits = []
+        for z in self.config["zones"]:
             poly = np.array([self._to_canvas(p) for p in z["points"]], np.float32)
             if cv2.pointPolygonTest(poly, (float(x), float(y)), False) >= 0:
-                return ("zones", z["id"])
+                hits.append((abs(cv2.contourArea(poly)), z["id"]))
+        if hits:  # 겹치면 작은 박스(예: 통로 박스 안의 경고등 박스)를 고른다
+            return ("zones", min(hits)[1])
         return None
 
     def _roi_menu(self, hit, e):
@@ -771,6 +817,16 @@ class GateGuardApp:
         menu = tk.Menu(self.root, tearoff=0)
         menu.add_command(label=item.get("name", ""), state="disabled")
         menu.add_separator()
+        if kind == "zones" and item.get("mode") == "entry":
+            menu.add_command(label="연속 입장 조건 설정… (방향·몇 초 안 몇 명)", command=lambda: self.edit_entry(rid))
+            menu.add_command(label="이름 변경…", command=lambda: self._rename(kind, rid))
+            menu.add_separator()
+            menu.add_command(label="삭제", command=lambda: self._delete(kind, rid))
+            try:
+                menu.tk_popup(e.x_root, e.y_root)
+            finally:
+                menu.grab_release()
+            return
         if kind == "zones":
             menu.add_command(label="감시 조건 설정… (점등/점멸·학습)", command=lambda: self.edit_zone(rid))
         menu.add_command(label="이름 변경…", command=lambda: self._rename(kind, rid))
@@ -820,6 +876,9 @@ class GateGuardApp:
         zone = next((z for z in self.config["zones"] if z["id"] == rid), None)
         if zone is None:
             return
+        if zone.get("mode") == "entry":
+            self.edit_entry(rid)
+            return
         res = ZoneDialog(self.root, zone, self.config["color"]).show()
         if not res:
             return
@@ -838,7 +897,7 @@ class GateGuardApp:
 
     def open_rules(self):
         if not self.config["zones"]:
-            messagebox.showinfo("경보 조건", "먼저 빨간불 ROI 박스를 그려 주세요.", parent=self.root)
+            messagebox.showinfo("경보 조건", "먼저 빨간불 ROI 박스나 연속 입장 박스를 그려 주세요.", parent=self.root)
             return
         snap = self.config.snapshot()
         if not self.lines_on:
@@ -989,12 +1048,16 @@ class GateGuardApp:
         ]
         self.lbl_status.configure(text="\n".join(lines))
         if self.lbl_counts is not None:
-            rules = m.rules.line_rules if m.rules else []
-            if rules:
-                self.lbl_counts.configure(text="\n".join(
-                    f"{r.name}:  A→B {r.counts['AtoB']}   B→A {r.counts['BtoA']}" for r in rules))
-            else:
-                self.lbl_counts.configure(text="통과선 없음")
+            rows = []
+            for r in (m.rules.entry_rules if m.rules else []):
+                row = f"{r.name}: 입장 {r.counts['in']}명  나감 {r.counts['out']}명"
+                if r.last_gap is not None:
+                    row += f"\n   최근 간격 {r.last_gap:.1f}초  (경보: {r.window:g}초 안 {r.min_people}명)"
+                rows.append(row)
+            if self.lines_on:
+                rows += [f"{r.name}:  A→B {r.counts['AtoB']}   B→A {r.counts['BtoA']}"
+                         for r in (m.rules.line_rules if m.rules else [])]
+            self.lbl_counts.configure(text="\n".join(rows) if rows else "연속 입장 박스 없음")
 
     def _blink(self):
         try:

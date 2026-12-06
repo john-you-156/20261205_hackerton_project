@@ -1,6 +1,6 @@
 """경보 조건 조합(AND / OR 규칙).
 
-ROI 들의 감지(빨간불 박스의 점등·점멸, 통과선의 꼬리물기·역방향·통과)를 '조건'으로 보고,
+ROI 들의 감지(빨간불 박스의 점등·점멸, 연속 입장 박스의 연속 입장, 통과선의 꼬리물기·역방향·통과)를 '조건'으로 보고,
 사용자가 만든 규칙이 맞을 때만 경보를 낸다.
 
 규칙 예)
@@ -16,7 +16,8 @@ ROI 들의 감지(빨간불 박스의 점등·점멸, 통과선의 꼬리물기�
 """
 
 LINE_CONDS = {"alarm": "꼬리물기·역방향", "pass": "통과"}
-SHORT = {"color": "빨간불", "zone": "침입", "tailgate": "꼬리물기", "reverse": "역방향", "pass": "통과"}
+SHORT = {"color": "빨간불", "zone": "침입", "tailgate": "꼬리물기", "reverse": "역방향", "pass": "통과",
+         "entry": "연속입장"}
 
 
 def member_label(member, cfg):
@@ -73,7 +74,7 @@ class RuleCombiner:
             if member.get("cond", "alarm") == "pass":
                 return ev.get("type") == "pass"
             return ev.get("type") in ("tailgate", "reverse")
-        return ev.get("type") in ("color", "zone")
+        return ev.get("type") in ("color", "zone", "entry")
 
     def feed(self, detections, t):
         """이번 프레임의 감지 목록 → 조합 경보 목록."""

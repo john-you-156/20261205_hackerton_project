@@ -25,6 +25,7 @@ SPOKEN = {
     "signal": "영상 신호 끊김",
     "test": "시험 경보",
     "combo": "조합 경보",
+    "entry": "연속 입장",
 }
 
 
@@ -291,7 +292,7 @@ class Monitor:
         else:
             for ev in events:
                 rule = ev.pop("_rule_obj")
-                if ev["type"] == "color":
+                if ev["type"] in ("color", "entry"):
                     rule.accept(t)
                 elif ev["type"] == "zone":
                     if self.person is not None and self.person.available:

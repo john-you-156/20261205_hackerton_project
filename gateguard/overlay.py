@@ -116,10 +116,11 @@ def draw_rois(frame, zones, lines, rules=None, now=None, color_cfg=None):
     zone_state = {r.id: r for r in (rules.zone_rules if rules else [])}
     color_state = {r.id: r for r in (rules.color_rules if rules else [])}
     line_state = {r.id: r for r in (rules.line_rules if rules else [])}
+    entry_state = {r.id: r for r in (getattr(rules, "entry_rules", []) if rules else [])}
     default_hsv = (color_cfg or {}).get("target_hsv") or DEFAULT_RED_HSV
     alert_polys = []
     for z in zones:
-        rule = zone_state.get(z["id"]) or color_state.get(z["id"])
+        rule = zone_state.get(z["id"]) or color_state.get(z["id"]) or entry_state.get(z["id"])
         if rule is not None and rule.alert_until > now and len(z["points"]) >= 3:
             alert_polys.append(np.round(geo.to_px(z["points"], w, h)).astype(np.int32))
     if alert_polys:
@@ -131,6 +132,9 @@ def draw_rois(frame, zones, lines, rules=None, now=None, color_cfg=None):
         if len(pts) < 3:
             continue
         top = pts[np.argmin(pts[:, 1])]
+        if z.get("mode") == "entry":
+            draw_entry(frame, z, pts, entry_state.get(z["id"]), now)
+            continue
         if z.get("mode", "color") == "motion":
             rule = zone_state.get(z["id"])
             alert = rule is not None and rule.alert_until > now
@@ -200,6 +204,56 @@ def draw_rois(frame, zones, lines, rules=None, now=None, color_cfg=None):
             label += f"  A→B {rule.counts['AtoB']} / B→A {rule.counts['BtoA']}"
         TEXT.put(frame, label, (ip1[0], ip1[1] + 6), 14, BLACK, YELLOW, anchor="lt")
     return frame
+
+
+ORANGE = (40, 150, 255)
+ENTRY_ARROW = {"right": (1, 0), "left": (-1, 0), "down": (0, 1), "up": (0, -1)}
+
+
+def _dashed(frame, p1, p2, color, thick=1, dash=8):
+    p1, p2 = np.asarray(p1, np.float32), np.asarray(p2, np.float32)
+    length = float(np.linalg.norm(p2 - p1))
+    if length < 1:
+        return
+    step = (p2 - p1) / length
+    pos = 0.0
+    while pos < length:
+        a = p1 + step * pos
+        b = p1 + step * min(length, pos + dash)
+        cv2.line(frame, (int(a[0]), int(a[1])), (int(b[0]), int(b[1])), color, thick, cv2.LINE_AA)
+        pos += dash * 2
+
+
+def draw_entry(frame, zone, pts, rule, now):
+    """연속 입장 박스: 주황 박스 + 들어가는 방향 화살표 + 세는 선(가운데 점선) + 사람 점."""
+    alert = rule is not None and rule.alert_until > now
+    color = RED if alert else ORANGE
+    cv2.polylines(frame, [pts], True, color, 4 if alert else 2, cv2.LINE_AA)
+    x, y, bw, bh = cv2.boundingRect(pts)
+    cx, cy = x + bw / 2.0, y + bh / 2.0
+    direction = rule.direction if rule is not None else zone.get("direction", "right")
+    dx, dy = ENTRY_ARROW.get(direction, (1, 0))
+    if dx:  # 세는 선은 화살표와 직각
+        _dashed(frame, (cx, y + 2), (cx, y + bh - 2), color, 1)
+    else:
+        _dashed(frame, (x + 2, cy), (x + bw - 2, cy), color, 1)
+    half = (bw if dx else bh) * 0.32
+    tail = (int(cx - dx * half), int(cy - dy * half))
+    tip = (int(cx + dx * half), int(cy + dy * half))
+    cv2.arrowedLine(frame, tail, tip, color, 3, cv2.LINE_AA, tipLength=0.3)
+    if rule is not None:
+        sx = frame.shape[1] / float(rule.scale[0])
+        sy = frame.shape[0] / float(rule.scale[1])
+        for b in rule.blobs:
+            cv2.circle(frame, (int(b[0] * sx), int(b[1] * sy)), 6, (255, 220, 80), -1, cv2.LINE_AA)
+    label = zone.get("name") or f"연속입장 {zone['id']}"
+    if rule is not None:
+        label += f"  입장 {rule.counts['in']}"
+        if rule.last_gap is not None and now - rule.last_entry < 10:
+            label += f" (간격 {rule.last_gap:.1f}초)"
+        label += f"  기준 {rule.min_people}명/{rule.window:g}초"
+    top = pts[np.argmin(pts[:, 1])]
+    TEXT.put(frame, label, (top[0], top[1] - 4), 14, WHITE, (20, 90, 170) if not alert else RED, anchor="lb")
 
 
 def draw_status(frame, station, armed, fps, extra="", alarm=False, now=None):

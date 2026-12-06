@@ -27,7 +27,9 @@ DEFAULTS = {
     "work_width": 960,
     # ROI 박스: {"id": 1, "name": "빨간불 1", "points": [[x, y] x4], "mode": "color",
     #            "learn": {"on": [켜짐 예시(색 범위+형태)...], "off": "정상 화면 png 파일명"}}
-    # mode "color" = 빨간불(경고등) 색상 감지, "motion" = 움직임(침입) 감지
+    # mode "color" = 빨간불(경고등) 색상 감지, "motion" = 움직임(침입) 감지,
+    #      "entry" = 연속 입장 박스 {"direction": "right|left|down|up", "min_people": 2, "window_sec": 1.3,
+    #                               "split_merged": true(붙어서 한 덩어리로 보이면 2명으로)}
     "zones": [],
     "lines": [],
     # 통과선(A-B, 꼬리물기)은 사용자 요청으로 꺼 둠. 다시 쓰려면 true
@@ -39,7 +41,8 @@ DEFAULTS = {
         "zone_occupancy": 0.12,   # 금지구역 면적 중 움직임 비율 기준
         "zone_hold_sec": 0.4,     # 기준 이상이 이 시간 이상 지속되면 경보
         "line_occupancy": 0.22,   # 통과선 띠 면적 중 움직임 비율 기준
-        "tailgate_sec": 1.3,      # 같은 방향 연속 통과 간격이 이보다 짧으면 꼬리물기
+        "tailgate_sec": 1.3,      # 같은 방향 연속 통과 간격이 이보다 짧으면 꼬리물기(새 연속 입장 박스의 기본값)
+        "entry_min_blob": 0.03,   # 연속 입장 박스: 박스 면적 중 이 비율보다 작은 움직임은 사람으로 안 봄
         "gap_merge_sec": 0.25,    # 이보다 짧은 끊김은 한 사람으로 봄
         "cooldown_sec": 8,        # 같은 ROI·같은 유형 재경보 대기
         "warmup_sec": 3,          # 시작 직후 배경 학습 시간

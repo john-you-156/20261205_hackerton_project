@@ -3,7 +3,8 @@
 위에서 내려다본 개찰구(게이트 본체 3개, 통로 2개)에 사람이 지나가는 장면을 만든다.
 게이트 본체 앞쪽에는 경고등이 있고 평소에는 초록, 무단통과 때 빨갛게 깜빡인다.
   5초  : 1번 통로 정상 통과
-  10초 : 2번 통로 두 사람이 0.75초 간격으로 붙어서 통과 (통과선 기능을 켰을 때만 꼬리물기)
+  10초 : 2번 통로 두 사람이 0.75초 간격으로 붙어서 통과 → 2번 통로 연속 입장 박스 '연속 입장'
+        (1번 통로의 5초·16초 두 사람은 11초 간격이라 경보 없음)
   16초 : 1번 통로 태그 없이 밀고 통과 → 1번 게이트 경고등 빨간불 → 빨간불 감지
   21초 : 가운데 게이트 본체 위로 넘어감 → 2번 게이트 경고등 빨간불 → 빨간불 감지
   27초 : 2번 통로 정상 통과
@@ -37,7 +38,7 @@ LAMP_R = 7
 GREEN_LAMP = (60, 200, 60)
 RED_LAMP = (40, 40, 230)
 
-EXPECTED = ["color", "color"]  # 통과선(꼬리물기)을 켜면 "tailgate" 가 하나 더 나옴
+EXPECTED = ["color", "color", "entry"]  # 통과선(꼬리물기)을 켜면 "tailgate" 가 하나 더 나옴
 
 
 def _n(x, y):
@@ -51,6 +52,11 @@ def _box(cx, cy, half=16):
 DEMO_ZONES = [
     {"id": i + 1, "name": f"{i + 1}번 게이트 경고등", "mode": "color", "points": _box(LAMP_X, (y0 + y1) // 2)}
     for i, (y0, y1) in enumerate(CABINETS)
+]
+DEMO_ENTRIES = [
+    {"id": 3 + i, "name": f"{i}번 통로 연속입장", "mode": "entry", "direction": "right", "min_people": 2,
+     "window_sec": 1.3, "points": [_n(430, cy - 33), _n(570, cy - 33), _n(570, cy + 33), _n(430, cy + 33)]}
+    for i, cy in LANES.items()
 ]
 DEMO_LINES = [
     {"id": 1, "name": "1번 통로", "p1": _n(500, 268), "p2": _n(500, 182), "allowed": "both"},
@@ -117,7 +123,7 @@ def make_demo_video(path, seconds=SECONDS, fps=FPS, seed=7):
 
 
 def apply_preset(config):
-    config["zones"] = [dict(z) for z in DEMO_ZONES]
+    config["zones"] = [dict(z) for z in DEMO_ZONES] + [dict(z) for z in DEMO_ENTRIES]
     lines_on = bool((config["features"] if "features" in config.data else {}).get("lines"))
     config["lines"] = [dict(ln) for ln in DEMO_LINES] if lines_on else []
     config["calib"] = None

@@ -492,6 +492,104 @@ class ZoneDialog(_Modal):
         self.destroy()
 
 
+# ---------------------------------------------------------------------- 연속 입장 박스
+ENTRY_DIR_CHOICES = [("right", "→ 오른쪽으로"), ("left", "← 왼쪽으로"), ("down", "↓ 아래로"), ("up", "↑ 위로")]
+
+
+class EntryDialog(_Modal):
+    """연속 입장 박스 한 개의 조건: 들어가는 방향 + ○초 안에 ○명."""
+
+    def __init__(self, parent, zone, new=False):
+        super().__init__(parent, ("연속 입장 박스 만들기 - " if new else "연속 입장 조건 - ") + zone.get("name", ""))
+        self.zone = dict(zone)
+        self.v = {
+            "name": tk.StringVar(value=zone.get("name", "")),
+            "dir": tk.StringVar(value=zone.get("direction", "right")),
+            "people": tk.IntVar(value=int(zone.get("min_people", 2))),
+            "window": tk.DoubleVar(value=float(zone.get("window_sec", 1.3))),
+            "split": tk.BooleanVar(value=bool(zone.get("split_merged", True))),
+        }
+        f = ttk.Frame(self, padding=14)
+        f.pack(fill="both", expand=True)
+        r = 0
+        if new:
+            ttk.Label(f, text="사람이 이 박스를 지나 들어가는 방향을 골라 주세요.", font=("", 11, "bold")).grid(
+                row=r, column=0, columnspan=3, sticky="w", pady=(0, 8))
+            r += 1
+        ttk.Label(f, text="이름").grid(row=r, column=0, sticky="w", pady=3)
+        ttk.Entry(f, textvariable=self.v["name"], width=26).grid(row=r, column=1, columnspan=2, sticky="w")
+        r += 1
+        ttk.Label(f, text="들어가는 방향\n(화면 기준)").grid(row=r, column=0, sticky="nw", pady=3)
+        box = ttk.Frame(f)
+        box.grid(row=r, column=1, sticky="nw")
+        for value, label in ENTRY_DIR_CHOICES:
+            ttk.Radiobutton(box, text=label, value=value, variable=self.v["dir"],
+                            command=self._preview).pack(anchor="w")
+        self.cv = tk.Canvas(f, width=200, height=120, bg="#2b2b2b", highlightthickness=0)
+        self.cv.grid(row=r, column=2, sticky="ne", padx=(12, 0))
+        r += 1
+        ttk.Separator(f).grid(row=r, column=0, columnspan=3, sticky="ew", pady=8)
+        r += 1
+        ttk.Label(f, text="경보 조건", font=("", 10, "bold")).grid(row=r, column=0, sticky="w", pady=3)
+        box = ttk.Frame(f)
+        box.grid(row=r, column=1, columnspan=2, sticky="w")
+        ttk.Spinbox(box, from_=0.3, to=10, increment=0.1, textvariable=self.v["window"], width=5).pack(side="left")
+        ttk.Label(box, text="초 안에").pack(side="left", padx=(2, 8))
+        ttk.Spinbox(box, from_=2, to=10, increment=1, textvariable=self.v["people"], width=4).pack(side="left")
+        ttk.Label(box, text="명 이상 들어가면 경보").pack(side="left", padx=2)
+        r += 1
+        ttk.Label(f, foreground="#555", justify="left", text=(
+            "예) 1.3초 안에 2명 → 앞사람 바로 뒤에 붙어 들어가면 경보, 혼자 지나가면 경보 없음\n"
+            "· 반대 방향(나오는 사람)은 세지 않습니다\n"
+            "· 박스는 통로 하나에 하나씩, 게이트 통로를 덮도록 그려 주세요")).grid(
+            row=r, column=0, columnspan=3, sticky="w", pady=(2, 6))
+        r += 1
+        ttk.Checkbutton(f, text="바짝 붙어 한 덩어리로 보여도 2명으로 보기", variable=self.v["split"]).grid(
+            row=r, column=0, columnspan=3, sticky="w")
+        r += 1
+        ttk.Label(f, foreground="#555", justify="left", text=(
+            "   보통 1명 길이의 1.7배 이상인 덩어리를 2명으로 셉니다 (5명 이상 지나간 뒤부터).\n"
+            "   유모차·큰 짐 때문에 오경보가 나면 끄세요.")).grid(row=r, column=0, columnspan=3, sticky="w")
+        r += 1
+        btns = ttk.Frame(f)
+        btns.grid(row=r, column=0, columnspan=3, sticky="e", pady=(12, 0))
+        ttk.Button(btns, text="저장", command=self.ok).pack(side="right", padx=4)
+        ttk.Button(btns, text="취소" if not new else "기본값으로 두기", command=self.cancel).pack(side="right")
+        self._preview()
+
+    def _preview(self):
+        c = self.cv
+        c.delete("all")
+        c.create_rectangle(30, 20, 170, 100, outline="#ff9b3d", width=2)
+        d = self.v["dir"].get()
+        if d in ("right", "left"):
+            c.create_line(100, 24, 100, 96, fill="#ff9b3d", dash=(4, 3))
+            a, b = ((60, 60), (140, 60)) if d == "right" else ((140, 60), (60, 60))
+            ent = (12, 60) if d == "right" else (188, 60)
+        else:
+            c.create_line(34, 60, 166, 60, fill="#ff9b3d", dash=(4, 3))
+            a, b = ((100, 32), (100, 88)) if d == "down" else ((100, 88), (100, 32))
+            ent = (100, 10) if d == "down" else (100, 112)
+        c.create_line(*a, *b, fill="#ff9b3d", width=4, arrow="last", arrowshape=(12, 14, 5))
+        c.create_text(*ent, text="입구", fill="#dddddd", font=("", 8))
+
+    def _num(self, key, cast, default):
+        try:
+            return cast(self.v[key].get())
+        except (tk.TclError, ValueError):
+            return default
+
+    def ok(self):
+        z = self.zone
+        z["name"] = self.v["name"].get().strip() or z.get("name", "")
+        z["direction"] = self.v["dir"].get()
+        z["min_people"] = max(2, min(10, self._num("people", int, 2)))
+        z["window_sec"] = round(max(0.3, min(10.0, self._num("window", float, 1.3))), 2)
+        z["split_merged"] = bool(self.v["split"].get())
+        self.result = z
+        self.destroy()
+
+
 # ---------------------------------------------------------------------- 경보 조건(조합 규칙)
 LINE_CHOICES = [("", "사용 안 함"), ("alarm", "꼬리물기·역방향"), ("pass", "통과(모든 통과)")]
 
@@ -529,8 +627,14 @@ class RuleEditor(_Modal):
         for z in cfg.get("zones", []):
             var = tk.BooleanVar(value=("zones", z["id"]) in members)
             self.zone_vars[z["id"]] = var
-            kind = "움직임" if z.get("mode") == "motion" else f"빨간불·{modes.get(z.get('light_mode', 'any'), '')}"
-            ttk.Checkbutton(lst, text=f"■ {z.get('name', z['id'])}  ({kind})", variable=var).grid(
+            if z.get("mode") == "entry":
+                arrow = dict(ENTRY_DIR_CHOICES).get(z.get("direction", "right"), "→").split()[0]
+                kind = f"연속 입장 {arrow} {z.get('min_people', 2)}명/{z.get('window_sec', 1.3):g}초"
+                mark = "▣"
+            else:
+                kind = "움직임" if z.get("mode") == "motion" else f"빨간불·{modes.get(z.get('light_mode', 'any'), '')}"
+                mark = "■"
+            ttk.Checkbutton(lst, text=f"{mark} {z.get('name', z['id'])}  ({kind})", variable=var).grid(
                 row=row, column=0, columnspan=2, sticky="w")
             row += 1
         self.line_vars = {}
@@ -543,7 +647,8 @@ class RuleEditor(_Modal):
                          width=16).grid(row=row, column=1, sticky="w", padx=6)
             row += 1
         if row == 0:
-            ttk.Label(lst, text="먼저 빨간불 ROI 박스를 그리세요.", foreground="#b00").grid(row=0, column=0)
+            ttk.Label(lst, text="먼저 빨간불 ROI 박스나 연속 입장 박스를 그리세요.", foreground="#b00").grid(
+                row=0, column=0)
         ttk.Checkbutton(f, text="이 규칙 사용", variable=self.v_enabled).grid(row=5, column=1, sticky="w", pady=(8, 0))
         btns = ttk.Frame(f)
         btns.grid(row=6, column=0, columnspan=3, sticky="e", pady=(12, 0))
@@ -604,7 +709,9 @@ class AlarmRulesDialog(_Modal):
         ttk.Button(row, text="삭제", command=self.delete).pack(side="left", padx=4)
         ttk.Label(f, foreground="#555", justify="left", text=(
             "예) '1번 경고등 AND 2번 경고등 (3초 안)' → 두 경고등이 모두 켜질 때만 경보\n"
-            "예) '1번 경고등 OR 2번 경고등' → 둘 중 하나만 켜져도 경보 (이 규칙 이름으로 알림)")).pack(anchor="w", pady=(8, 0))
+            "예) '1번 경고등 OR 2번 경고등' → 둘 중 하나만 켜져도 경보 (이 규칙 이름으로 알림)\n"
+            "예) '1번 경고등 AND 1번 통로 연속입장 (3초 안)' → 경고등도 켜지고 연달아 들어갈 때만 경보")).pack(
+            anchor="w", pady=(8, 0))
         btns = ttk.Frame(f)
         btns.pack(fill="x", pady=(12, 0))
         ttk.Button(btns, text="저장", command=self.ok).pack(side="right", padx=4)
