@@ -3,7 +3,7 @@
 위에서 내려다본 개찰구(게이트 본체 3개, 통로 2개)에 사람이 지나가는 장면을 만든다.
 게이트 본체 앞쪽에는 경고등이 있고 평소에는 초록, 무단통과 때 빨갛게 깜빡인다.
   5초  : 1번 통로 정상 통과
-  10초 : 2번 통로 두 사람이 0.75초 간격으로 붙어서 통과 → 꼬리물기
+  10초 : 2번 통로 두 사람이 0.75초 간격으로 붙어서 통과 (통과선 기능을 켰을 때만 꼬리물기)
   16초 : 1번 통로 태그 없이 밀고 통과 → 1번 게이트 경고등 빨간불 → 빨간불 감지
   21초 : 가운데 게이트 본체 위로 넘어감 → 2번 게이트 경고등 빨간불 → 빨간불 감지
   27초 : 2번 통로 정상 통과
@@ -37,7 +37,7 @@ LAMP_R = 7
 GREEN_LAMP = (60, 200, 60)
 RED_LAMP = (40, 40, 230)
 
-EXPECTED = ["tailgate", "color", "color"]
+EXPECTED = ["color", "color"]  # 통과선(꼬리물기)을 켜면 "tailgate" 가 하나 더 나옴
 
 
 def _n(x, y):
@@ -118,7 +118,8 @@ def make_demo_video(path, seconds=SECONDS, fps=FPS, seed=7):
 
 def apply_preset(config):
     config["zones"] = [dict(z) for z in DEMO_ZONES]
-    config["lines"] = [dict(ln) for ln in DEMO_LINES]
+    lines_on = bool((config["features"] if "features" in config.data else {}).get("lines"))
+    config["lines"] = [dict(ln) for ln in DEMO_LINES] if lines_on else []
     config["calib"] = None
     col = dict(config["color"])
     col["target_hsv"] = list(DEFAULT_RED_HSV)

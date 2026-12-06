@@ -112,6 +112,11 @@ class Monitor:
         self._warm_start = self.clock() if on else self._warm_start
         self._signal_alerted = False
         self._log("감시 시작" if on else "감시 중지")
+        n = self.cfg["notify"]
+        if n.get("notify_arm"):
+            station = n.get("station_name", "")
+            self.notifier.enqueue("text", f"{'🟢' if on else '⚪'} [{station}] 감시 {'시작' if on else '중지'}",
+                                  time.strftime("%Y-%m-%d %H:%M:%S"), tag="arm")
 
     def reload_settings(self):
         self.cfg = self.config.snapshot()
@@ -197,10 +202,13 @@ class Monitor:
         self.motion.reset()
         self._warm_start = self.clock()
 
+    def _lines(self):
+        return self.cfg["lines"] if (self.cfg.get("features") or {}).get("lines") else []
+
     def _build_rules(self):
         ww, wh = self._work_size
         det_size = (ww // 2, wh // 2)
-        self.rules = RuleEngine(self.cfg["zones"], self.cfg["lines"], det_size, self.cfg["detect"],
+        self.rules = RuleEngine(self.cfg["zones"], self._lines(), det_size, self.cfg["detect"],
                                 work_size=(ww, wh), color_cfg=self.cfg.get("color"))
         self.zone_masks_work = {z["id"]: geo.poly_mask(z["points"], ww, wh) for z in self.cfg["zones"]
                                 if len(z["points"]) >= 3 and z.get("mode") == "motion"}
@@ -304,7 +312,7 @@ class Monitor:
                 confirmed = [ev for ev in confirmed if ev["type"] != "pass"]
 
         disp = work.copy()
-        draw_rois(disp, self.cfg["zones"], self.cfg["lines"], self.rules, t, self.cfg.get("color"))
+        draw_rois(disp, self.cfg["zones"], self._lines(), self.rules, t, self.cfg.get("color"))
         extra = "" if warm else "배경 학습 중…"
         draw_status(disp, self.cfg["notify"].get("station_name", ""), self.armed, self.fps, extra,
                     alarm=self.alarm_active, now=t)

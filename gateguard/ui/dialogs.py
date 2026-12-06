@@ -1,13 +1,11 @@
 """영상 소스 선택 창 · 설정 창."""
 import os
-import secrets
 import threading
 import tkinter as tk
 from tkinter import colorchooser, filedialog, messagebox, ttk
 
 from ..capture import probe_devices
 from ..colorutil import DEFAULT_RED_HSV, hsv_to_bgr, hsv_to_hex, rgb_to_hsv
-from ..notifier import NtfyClient, TelegramClient
 from ..paths import resource
 
 RESOLUTIONS = ["640x480", "1280x720", "1920x1080"]
@@ -171,7 +169,7 @@ class SettingsDialog(_Modal):
     def __init__(self, parent, cfg):
         super().__init__(parent, "설정")
         self.cfg = cfg
-        d, a, rec, n = cfg["detect"], cfg["alarm"], cfg["record"], cfg["notify"]
+        d, a, rec = cfg["detect"], cfg["alarm"], cfg["record"]
         col = cfg["color"]
         self.color_hsv = list(col.get("target_hsv") or DEFAULT_RED_HSV)
         self.v = {
@@ -206,16 +204,6 @@ class SettingsDialog(_Modal):
             "min_free_gb": tk.DoubleVar(value=float(rec.get("min_free_gb", 5))),
             "rec_dir": tk.StringVar(value=str(rec.get("dir", ""))),
             "work_width": tk.StringVar(value=str(cfg.get("work_width", 960))),
-            "station_name": tk.StringVar(value=n["station_name"]),
-            "telegram_enabled": tk.BooleanVar(value=bool(n["telegram_enabled"])),
-            "telegram_token": tk.StringVar(value=n["telegram_token"]),
-            "telegram_chat_id": tk.StringVar(value=str(n["telegram_chat_id"])),
-            "ntfy_enabled": tk.BooleanVar(value=bool(n["ntfy_enabled"])),
-            "ntfy_server": tk.StringVar(value=n["ntfy_server"]),
-            "ntfy_topic": tk.StringVar(value=n["ntfy_topic"]),
-            "send_photo": tk.BooleanVar(value=bool(n["send_photo"])),
-            "send_video": tk.BooleanVar(value=bool(n["send_video"])),
-            "notify_signal_lost": tk.BooleanVar(value=bool(n["notify_signal_lost"])),
         }
         self.status = tk.StringVar(value="")
 
@@ -224,9 +212,8 @@ class SettingsDialog(_Modal):
         nb = ttk.Notebook(outer)
         nb.pack(fill="both", expand=True)
         nb.add(self._tab_color(nb), text="빨간불 감지")
-        nb.add(self._tab_detect(nb), text="통과선·움직임")
+        nb.add(self._tab_detect(nb), text="움직임")
         nb.add(self._tab_alarm(nb), text="경보·녹화")
-        nb.add(self._tab_notify(nb), text="휴대폰 전송")
         bottom = ttk.Frame(outer)
         bottom.pack(fill="x", pady=(10, 0))
         ttk.Label(bottom, textvariable=self.status, foreground="#0a6").pack(side="left")
@@ -361,102 +348,6 @@ class SettingsDialog(_Modal):
         if path:
             self.v["rec_dir"].set(path)
 
-    def _tab_notify(self, nb):
-        f = ttk.Frame(nb, padding=12)
-        self._row(f, 0, "역/위치 이름", lambda p: ttk.Entry(p, textvariable=self.v["station_name"], width=30))
-        ttk.Separator(f).grid(row=1, column=0, columnspan=3, sticky="ew", pady=6)
-        self._row(f, 2, "텔레그램 사용", lambda p: ttk.Checkbutton(p, variable=self.v["telegram_enabled"]))
-        self._row(f, 3, "봇 토큰", lambda p: ttk.Entry(p, textvariable=self.v["telegram_token"], width=46))
-
-        def chat_row(p):
-            box = ttk.Frame(p)
-            ttk.Entry(box, textvariable=self.v["telegram_chat_id"], width=20).pack(side="left")
-            ttk.Button(box, text="채팅 ID 자동 찾기", command=self._find_chat).pack(side="left", padx=6)
-            return box
-
-        self._row(f, 4, "채팅 ID", chat_row)
-        ttk.Label(
-            f, foreground="#555", justify="left",
-            text="① 텔레그램 @BotFather 에서 /newbot → 토큰 복사  ② 만든 봇에게 아무 메시지 보내기  ③ '채팅 ID 자동 찾기'",
-        ).grid(row=5, column=0, columnspan=3, sticky="w", pady=(0, 6))
-        ttk.Separator(f).grid(row=6, column=0, columnspan=3, sticky="ew", pady=6)
-        self._row(f, 7, "ntfy 사용", lambda p: ttk.Checkbutton(p, variable=self.v["ntfy_enabled"]))
-        self._row(f, 8, "ntfy 서버", lambda p: ttk.Entry(p, textvariable=self.v["ntfy_server"], width=30))
-
-        def topic_row(p):
-            box = ttk.Frame(p)
-            ttk.Entry(box, textvariable=self.v["ntfy_topic"], width=28).pack(side="left")
-            ttk.Button(box, text="무작위 토픽", command=lambda: self.v["ntfy_topic"].set(
-                "gateguard-" + secrets.token_hex(5))).pack(side="left", padx=6)
-            return box
-
-        self._row(f, 9, "ntfy 토픽", topic_row)
-        ttk.Label(f, foreground="#555", text="휴대폰에 ntfy 앱 설치 → 같은 토픽 구독 (가입 불필요, 남이 추측 못하게 길게)").grid(
-            row=10, column=0, columnspan=3, sticky="w", pady=(0, 6))
-        ttk.Separator(f).grid(row=11, column=0, columnspan=3, sticky="ew", pady=6)
-        opts = ttk.Frame(f)
-        opts.grid(row=12, column=0, columnspan=3, sticky="w")
-        ttk.Checkbutton(opts, text="사진 전송", variable=self.v["send_photo"]).pack(side="left")
-        ttk.Checkbutton(opts, text="녹화영상 전송", variable=self.v["send_video"]).pack(side="left", padx=10)
-        ttk.Checkbutton(opts, text="영상 끊김 알림", variable=self.v["notify_signal_lost"]).pack(side="left")
-        ttk.Button(f, text="테스트 전송", command=self._test_send).grid(row=13, column=0, sticky="w", pady=(10, 0))
-        return f
-
-    # -- 동작
-    def _find_chat(self):
-        token = self.v["telegram_token"].get().strip()
-        if not token:
-            messagebox.showinfo("텔레그램", "먼저 봇 토큰을 입력하세요.", parent=self)
-            return
-        self.status.set("채팅 ID 찾는 중…")
-
-        def work():
-            try:
-                chat_id, name = TelegramClient(token, "").find_chat_id()
-                msg = (chat_id, name, "")
-            except Exception as exc:  # noqa: BLE001
-                msg = (None, "", str(exc))
-            self.after(0, lambda: self._found_chat(*msg))
-
-        threading.Thread(target=work, daemon=True).start()
-
-    def _found_chat(self, chat_id, name, err):
-        if chat_id:
-            self.v["telegram_chat_id"].set(chat_id)
-            self.status.set(f"채팅 ID 찾음: {chat_id} ({name})")
-        elif err:
-            self.status.set("")
-            messagebox.showerror("텔레그램", f"실패: {err}", parent=self)
-        else:
-            self.status.set("")
-            messagebox.showinfo("텔레그램", "봇에게 온 메시지가 없습니다. 휴대폰에서 봇에게 아무 말이나 보낸 뒤 다시 누르세요.",
-                                parent=self)
-
-    def _test_send(self):
-        v = {k: var.get() for k, var in self.v.items() if k.startswith(("telegram", "ntfy", "station"))}
-        self.status.set("테스트 전송 중…")
-
-        def work():
-            out = []
-            text = f"[{v['station_name']}] GateGuard 테스트 알림입니다."
-            if v["telegram_enabled"]:
-                try:
-                    TelegramClient(v["telegram_token"], v["telegram_chat_id"]).send_text(text)
-                    out.append("텔레그램: 성공")
-                except Exception as exc:  # noqa: BLE001
-                    out.append(f"텔레그램: 실패 - {exc}")
-            if v["ntfy_enabled"]:
-                try:
-                    NtfyClient(v["ntfy_server"], v["ntfy_topic"]).send_text("GateGuard 테스트", text)
-                    out.append("ntfy: 성공")
-                except Exception as exc:  # noqa: BLE001
-                    out.append(f"ntfy: 실패 - {exc}")
-            if not out:
-                out.append("텔레그램/ntfy 중 하나 이상을 '사용'으로 체크하세요.")
-            self.after(0, lambda: (self.status.set(""), messagebox.showinfo("테스트 전송", "\n".join(out), parent=self)))
-
-        threading.Thread(target=work, daemon=True).start()
-
     def _get(self, key, cast, fallback):
         try:
             return cast(self.v[key].get())
@@ -465,7 +356,7 @@ class SettingsDialog(_Modal):
 
     def ok(self):
         c = self.cfg
-        d, a, rec, n = c["detect"], c["alarm"], c["record"], c["notify"]
+        d, a, rec = c["detect"], c["alarm"], c["record"]
         col = c["color"]
         col["target_hsv"] = list(self.color_hsv)
         col["h_tol"] = max(1, min(89, self._get("c_h_tol", int, col["h_tol"])))
@@ -500,11 +391,6 @@ class SettingsDialog(_Modal):
         rec["min_free_gb"] = max(0.0, self._get("min_free_gb", float, rec.get("min_free_gb", 5)))
         rec["dir"] = self.v["rec_dir"].get().strip()
         c["work_width"] = max(320, self._get("work_width", int, c.get("work_width", 960)))
-        n["station_name"] = self.v["station_name"].get().strip()
-        for key in ("telegram_enabled", "ntfy_enabled", "send_photo", "send_video", "notify_signal_lost"):
-            n[key] = bool(self.v[key].get())
-        for key in ("telegram_token", "telegram_chat_id", "ntfy_server", "ntfy_topic"):
-            n[key] = self.v[key].get().strip()
         self.result = c
         self.destroy()
 
@@ -657,7 +543,7 @@ class RuleEditor(_Modal):
                          width=16).grid(row=row, column=1, sticky="w", padx=6)
             row += 1
         if row == 0:
-            ttk.Label(lst, text="먼저 빨간불 ROI 박스나 통과선을 그리세요.", foreground="#b00").grid(row=0, column=0)
+            ttk.Label(lst, text="먼저 빨간불 ROI 박스를 그리세요.", foreground="#b00").grid(row=0, column=0)
         ttk.Checkbutton(f, text="이 규칙 사용", variable=self.v_enabled).grid(row=5, column=1, sticky="w", pady=(8, 0))
         btns = ttk.Frame(f)
         btns.grid(row=6, column=0, columnspan=3, sticky="e", pady=(12, 0))
@@ -717,7 +603,7 @@ class AlarmRulesDialog(_Modal):
         ttk.Button(row, text="켜기/끄기", command=self.toggle).pack(side="left")
         ttk.Button(row, text="삭제", command=self.delete).pack(side="left", padx=4)
         ttk.Label(f, foreground="#555", justify="left", text=(
-            "예) '1번 경고등 점멸 AND 1번 통로 통과 (3초 안)' → 경고등이 깜빡이고 그 통로로 누군가 지나갈 때만 경보\n"
+            "예) '1번 경고등 AND 2번 경고등 (3초 안)' → 두 경고등이 모두 켜질 때만 경보\n"
             "예) '1번 경고등 OR 2번 경고등' → 둘 중 하나만 켜져도 경보 (이 규칙 이름으로 알림)")).pack(anchor="w", pady=(8, 0))
         btns = ttk.Frame(f)
         btns.pack(fill="x", pady=(12, 0))

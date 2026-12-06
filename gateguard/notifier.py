@@ -14,14 +14,38 @@ import requests
 TELEGRAM_API = "https://api.telegram.org/bot{token}/{method}"
 
 
+def parse_chat_ids(text):
+    """'123, -456 789' → ['123', '-456', '789'] (여러 사람·단체방)."""
+    out = []
+    for part in str(text or "").replace(";", ",").replace(" ", ",").split(","):
+        part = part.strip()
+        if part and part not in out:
+            out.append(part)
+    return out
+
+
+def chat_label(chat):
+    name = chat.get("title") or " ".join(x for x in (chat.get("first_name"), chat.get("last_name")) if x)
+    if not name:
+        name = chat.get("username") or ""
+    kind = {"private": "개인", "group": "단체방", "supergroup": "단체방", "channel": "채널"}.get(chat.get("type"), "")
+    return f"{name} ({kind})" if kind else name
+
+
 class TelegramClient:
+    """텔레그램 봇. chat_id 에 여러 개를 쉼표로 적으면 모두에게 보낸다."""
+
     def __init__(self, token, chat_id):
         self.token = (token or "").strip()
-        self.chat_id = str(chat_id or "").strip()
+        self.chat_ids = parse_chat_ids(chat_id)
+
+    @property
+    def chat_id(self):
+        return ",".join(self.chat_ids)
 
     @property
     def ready(self):
-        return bool(self.token and self.chat_id)
+        return bool(self.token and self.chat_ids)
 
     def _url(self, method):
         return TELEGRAM_API.format(token=self.token, method=method)
@@ -36,40 +60,86 @@ class TelegramClient:
             raise RuntimeError(f"Telegram {method} 실패: {body.get('description', resp.status_code)}")
         return body
 
+    def _each(self, fn):
+        errors = []
+        for cid in self.chat_ids:
+            try:
+                fn(cid)
+            except Exception as exc:  # noqa: BLE001 - 한 명 실패해도 나머지에게는 보냄
+                errors.append(f"{cid}: {exc}")
+        if errors and len(errors) == len(self.chat_ids):
+            raise RuntimeError("; ".join(errors))
+        return errors
+
     def send_text(self, text):
-        return self._post("sendMessage", {"chat_id": self.chat_id, "text": text})
+        return self._each(lambda cid: self._post("sendMessage", {"chat_id": cid, "text": text}))
 
     def send_photo(self, path, caption=""):
-        with open(path, "rb") as f:
-            return self._post(
-                "sendPhoto", {"chat_id": self.chat_id, "caption": caption[:1000]}, {"photo": (os.path.basename(path), f)}
-            )
+        def one(cid):
+            with open(path, "rb") as f:
+                self._post("sendPhoto", {"chat_id": cid, "caption": caption[:1000]}, {"photo": (os.path.basename(path), f)})
+
+        return self._each(one)
 
     def send_video(self, path, caption=""):
-        data = {"chat_id": self.chat_id, "caption": caption[:1000], "supports_streaming": "true"}
+        def one(cid):
+            data = {"chat_id": cid, "caption": caption[:1000], "supports_streaming": "true"}
+            try:
+                with open(path, "rb") as f:
+                    self._post("sendVideo", data, {"video": (os.path.basename(path), f, "video/mp4")}, timeout=120)
+            except RuntimeError:
+                with open(path, "rb") as f:
+                    self._post("sendDocument", {"chat_id": cid, "caption": caption[:1000]},
+                               {"document": (os.path.basename(path), f)}, timeout=120)
+
+        return self._each(one)
+
+    def get_me(self):
+        """토큰 확인. 반환: 봇 사용자명(@ 없이)."""
+        resp = requests.get(self._url("getMe"), timeout=15)
         try:
-            with open(path, "rb") as f:
-                return self._post("sendVideo", data, {"video": (os.path.basename(path), f, "video/mp4")}, timeout=120)
-        except RuntimeError:
-            with open(path, "rb") as f:
-                return self._post(
-                    "sendDocument", {"chat_id": self.chat_id, "caption": caption[:1000]},
-                    {"document": (os.path.basename(path), f)}, timeout=120,
-                )
+            body = resp.json()
+        except ValueError:
+            body = {"ok": False, "description": resp.text[:200]}
+        if not body.get("ok"):
+            raise RuntimeError(body.get("description", "토큰이 올바르지 않습니다"))
+        return body["result"].get("username", "")
+
+    def poll_chats(self, wait_sec=60, should_stop=None, on_tick=None):
+        """봇에게 메시지를 보낸 대화방을 기다렸다가 돌려준다. 반환: [(chat_id, 표시 이름)]."""
+        found = {}
+        offset = None
+        deadline = time.time() + wait_sec
+        while time.time() < deadline:
+            if should_stop and should_stop():
+                break
+            if on_tick:
+                on_tick(max(0, int(deadline - time.time())))
+            params = {"timeout": 5, "allowed_updates": '["message","channel_post","my_chat_member"]'}
+            if offset is not None:
+                params["offset"] = offset
+            resp = requests.get(self._url("getUpdates"), params=params, timeout=15)
+            body = resp.json()
+            if not body.get("ok"):
+                raise RuntimeError(body.get("description", "getUpdates 실패"))
+            for upd in body.get("result", []):
+                offset = upd["update_id"] + 1
+                msg = upd.get("message") or upd.get("channel_post") or upd.get("my_chat_member") or {}
+                chat = msg.get("chat") or {}
+                if "id" in chat:
+                    found[str(chat["id"])] = chat_label(chat)
+            if found:
+                break
+        if offset is not None:  # 읽은 메시지 정리
+            try:
+                requests.get(self._url("getUpdates"), params={"offset": offset, "timeout": 0}, timeout=10)
+            except requests.RequestException:
+                pass
+        return list(found.items())
 
     def find_chat_id(self):
-        """사용자가 봇에게 아무 메시지나 보낸 뒤 호출하면 가장 최근 채팅 ID 를 돌려준다."""
-        resp = requests.get(self._url("getUpdates"), timeout=15)
-        body = resp.json()
-        if not body.get("ok"):
-            raise RuntimeError(body.get("description", "getUpdates 실패"))
-        for upd in reversed(body.get("result", [])):
-            msg = upd.get("message") or upd.get("channel_post") or upd.get("my_chat_member") or {}
-            chat = msg.get("chat") or {}
-            if "id" in chat:
-                name = chat.get("title") or chat.get("first_name") or chat.get("username") or ""
-                return str(chat["id"]), name
-        return None, ""
+        chats = self.poll_chats(wait_sec=1)
+        return chats[-1] if chats else (None, "")
 
 
 class NtfyClient:
@@ -166,15 +236,16 @@ class Notifier:
             targets.append("ntfy")
         for target in targets:
             err = ""
+            partial = []
             for attempt in range(retries):
                 try:
                     if target == "텔레그램":
                         if kind == "photo":
-                            self.telegram.send_photo(path, caption)
+                            partial = self.telegram.send_photo(path, caption) or []
                         elif kind == "video":
-                            self.telegram.send_video(path, caption)
+                            partial = self.telegram.send_video(path, caption) or []
                         else:
-                            self.telegram.send_text(caption)
+                            partial = self.telegram.send_text(caption) or []
                     else:
                         if kind in ("photo", "video"):
                             self.ntfy.send_file(path, title, text)
@@ -186,5 +257,10 @@ class Notifier:
                     err = str(exc)[:160]
                     if attempt < retries - 1:
                         time.sleep(2 + attempt * 3)
-            results.append(f"{target} {'성공' if not err else '실패 - ' + err}")
+            if err:
+                results.append(f"{target} 실패 - {err}")
+            elif partial:
+                results.append(f"{target} 일부 실패 - {'; '.join(partial)[:200]}")
+            else:
+                results.append(f"{target} 성공")
         return results

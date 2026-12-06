@@ -52,29 +52,47 @@ def save_jpg(path, frame, quality=90):
     return True
 
 
+_FAILED_CODECS = set()  # 열리긴 했지만 빈 파일을 만든 코덱은 다음부터 건너뜀
+
+
 def open_writer(path, fps, size):
     """MP4 저장기 열기. 다 쓸 때까지 _gg_ 임시 이름으로 쓰고 끝나면 진짜 이름으로 옮긴다
     (파일이 보이면 완성된 것). 한글 경로면 ASCII 임시 폴더에 쓴다.
 
-    반환: (writer, 실제로 쓰는 경로) 또는 (None, None)
+    반환: (writer, 실제로 쓰는 경로, 사용한 코덱) 또는 (None, None, None)
     """
     target_dir = os.path.dirname(path)
     tmp_name = f"_gg_{os.getpid()}_{int(time.time() * 1000)}_{os.path.basename(path)}"
     work_dir = target_dir if is_ascii(path) else ascii_work_dir(target_dir)
     work_path = os.path.join(work_dir, tmp_name if is_ascii(tmp_name) else f"_gg_{int(time.time() * 1000)}.mp4")
-    for codec in ("avc1", "mp4v"):
-        writer = cv2.VideoWriter(work_path, cv2.VideoWriter_fourcc(*codec), float(fps), size)
+    attempts = []
+    if os.name == "nt" and hasattr(cv2, "CAP_MSMF"):
+        # Windows 기본 H.264 인코더(Media Foundation) → 아이폰 텔레그램에서도 바로 재생됨
+        attempts.append((cv2.CAP_MSMF, "H264"))
+    attempts += [(None, "avc1"), (None, "mp4v")]
+    for api, codec in attempts:
+        if (api, codec) in _FAILED_CODECS:
+            continue
+        try:
+            if api is None:
+                writer = cv2.VideoWriter(work_path, cv2.VideoWriter_fourcc(*codec), float(fps), size)
+            else:
+                writer = cv2.VideoWriter(work_path, api, cv2.VideoWriter_fourcc(*codec), float(fps), size)
+        except cv2.error:
+            continue
         if writer.isOpened():
-            return writer, work_path
+            return writer, work_path, (api, codec)
         writer.release()
-    return None, None
+    return None, None, None
 
 
-def finish_writer(writer, work_path, final_path):
+def finish_writer(writer, work_path, final_path, used=None):
     writer.release()
     if not work_path or not os.path.exists(work_path) or os.path.getsize(work_path) < 1024:
         if work_path and os.path.exists(work_path):
             os.remove(work_path)
+        if used is not None:
+            _FAILED_CODECS.add(used)
         return False
     if os.path.abspath(work_path) != os.path.abspath(final_path):
         shutil.move(work_path, final_path)
@@ -202,17 +220,20 @@ class ClipRecorder:
             return False
         first = job.frame(0)
         h, w = first.shape[:2]
-        writer, work_path = open_writer(job.path, job.fps, (w, h))
-        if writer is None:
-            return False
-        for i in range(len(frames)):
-            frame = first if i == 0 else job.frame(i)
-            if frame is None:
-                continue
-            if frame.shape[0] != h or frame.shape[1] != w:
-                frame = cv2.resize(frame, (w, h))
-            writer.write(frame)
-        return finish_writer(writer, work_path, job.path)
+        for _attempt in range(3):  # 코덱이 빈 파일을 만들면 다음 코덱으로 다시
+            writer, work_path, used = open_writer(job.path, job.fps, (w, h))
+            if writer is None:
+                return False
+            for i in range(len(frames)):
+                frame = first if i == 0 else job.frame(i)
+                if frame is None:
+                    continue
+                if frame.shape[0] != h or frame.shape[1] != w:
+                    frame = cv2.resize(frame, (w, h))
+                writer.write(frame)
+            if finish_writer(writer, work_path, job.path, used):
+                return True
+        return False
 
 
 # ---------------------------------------------------------------------- 상시 녹화
@@ -250,7 +271,7 @@ class ContinuousRecorder:
         self._thread.join(timeout=5)
 
     def _loop(self):
-        writer = work_path = final_path = None
+        writer = work_path = final_path = used = None
         seg_start = 0.0
         size = None
         day = None
@@ -259,7 +280,7 @@ class ContinuousRecorder:
             nonlocal writer, work_path, final_path
             if writer is not None:
                 try:
-                    finish_writer(writer, work_path, final_path)
+                    finish_writer(writer, work_path, final_path, used)
                 except OSError as exc:
                     self.log(f"[상시 녹화] 파일 마무리 실패: {exc}")
             writer = work_path = final_path = None
@@ -286,7 +307,7 @@ class ContinuousRecorder:
                     self.log(f"[상시 녹화] 폴더를 만들 수 없음: {exc}")
                     continue
                 final_path = os.path.join(folder, time.strftime("%Y%m%d_%H%M%S", time.localtime(t)) + ".mp4")
-                writer, work_path = open_writer(final_path, self.fps, (w, h))
+                writer, work_path, used = open_writer(final_path, self.fps, (w, h))
                 if writer is None:
                     self.log("[상시 녹화] 영상 저장기를 열 수 없음")
                     final_path = None

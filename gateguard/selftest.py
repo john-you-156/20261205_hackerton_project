@@ -4,10 +4,10 @@
   1) 기본 색 판정  : 경고등에 딱 맞춘 박스 + 기본 빨강
   2) 학습 판정     : 일부러 크게 그린 박스(사람이 지나가는 통로까지 포함) + 켜짐/정상 학습
      → 주황 옷 승객이 박스를 지나가도 오경보 없이 경고등만 잡아야 통과
-     (1·2 는 꼬리물기 1회, 빨간불 2회)
+     (1·2 는 빨간불 2회)
   3) 불빛 조건      : 1번 박스 '점멸', 2번 박스 '점등(0.5초)' → 깜빡이는 경고등이므로 1번만 경보
-  4) 조합 규칙      : OR(2번 통로 꼬리물기), AND(1번 경고등 + 1번 통로 통과, 3초),
-                      AND(1번 경고등 + 2번 경고등, 6초) 는 경보 / 같은 조합 3초·3번 경고등 포함 규칙은 경보 없음
+  4) 조합 규칙      : AND(1번+2번 경고등, 6초), OR(1번 또는 3번 경고등) 는 경보 /
+                      AND(1번+2번, 3초)·AND(3번 포함) 은 경보 없음
 """
 import os
 import queue
@@ -153,20 +153,18 @@ def run_selftest(video=None, keep=False):
     demo.apply_preset(cfg3)
     cfg3["zones"][0].update(light_mode="blink", blink_count=3, blink_window=4)
     cfg3["zones"][1].update(light_mode="steady", hold_sec=0.5)
-    passes.append(("3) 불빛 조건 (1번 점멸 / 2번 점등 0.5초)", cfg3, ["color", "tailgate"]))
+    passes.append(("3) 불빛 조건 (1번 점멸 / 2번 점등 0.5초)", cfg3, ["color"]))
 
     cfg4 = base_cfg("config_rules.json")
     demo.apply_preset(cfg4)
     z = lambda i: {"kind": "zones", "id": i}  # noqa: E731
     cfg4["alarm_logic"] = {"mode": "rules", "rules": [
-        {"id": 1, "name": "R1 꼬리물기", "logic": "or", "members": [{"kind": "lines", "id": 2, "cond": "alarm"}]},
-        {"id": 2, "name": "R2 경고등1+통과", "logic": "and", "window_sec": 3,
-         "members": [z(1), {"kind": "lines", "id": 1, "cond": "pass"}]},
         {"id": 3, "name": "R3 경고등1+2", "logic": "and", "window_sec": 6, "members": [z(1), z(2)]},
         {"id": 4, "name": "R4 경고등1+2 짧게", "logic": "and", "window_sec": 3, "members": [z(1), z(2)]},
         {"id": 5, "name": "R5 경고등3 포함", "logic": "and", "window_sec": 10, "members": [z(3), z(1)]},
+        {"id": 6, "name": "R6 경고등1 또는 3", "logic": "or", "members": [z(1), z(3)]},
     ]}
-    passes.append(("4) 조합 규칙 (AND/OR)", cfg4, ["R1 꼬리물기", "R2 경고등1+통과", "R3 경고등1+2"]))
+    passes.append(("4) 조합 규칙 (AND/OR)", cfg4, ["R3 경고등1+2", "R6 경고등1 또는 3"]))
 
     result = 0
     for title, cfg, expected in passes:

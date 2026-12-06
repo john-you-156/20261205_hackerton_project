@@ -66,11 +66,18 @@ def probe_devices(max_index=6):
 
 
 class VideoSource:
-    """별도 스레드에서 계속 읽어 항상 최신 프레임만 넘겨준다(지연 누적 방지)."""
+    """별도 스레드에서 계속 읽어 항상 최신 프레임만 넘겨준다(지연 누적 방지).
+
+    영상 파일이면 재생 조작(일시정지, 탐색, 속도, 전체 반복 / 구간(A-B) 반복 / 반복 없음)을 지원한다.
+    """
+
+    SPEEDS = (0.5, 1.0, 2.0)
 
     def __init__(self, src_cfg):
         self.cfg = dict(src_cfg)
         self.mode = self.cfg.get("mode", "usb")
+        target = str(self.cfg.get("file", "")).lower()
+        self.is_file = self.mode == "file" and not target.startswith(("rtsp://", "http://", "https://"))
         self.cap = None
         self._lock = threading.Lock()
         self._frame = None
@@ -82,6 +89,51 @@ class VideoSource:
         self.fps = 0.0
         self.size = (0, 0)
         self.last_ok = 0.0
+        # 파일 재생 상태
+        self.file_fps = 15.0
+        self.total_frames = 0
+        self.pos_frame = 0
+        self.paused = False
+        self.ended = False
+        self.speed = 1.0
+        self.loop_mode = "all" if self.cfg.get("loop", True) else "none"  # all / ab / none
+        self.ab = [None, None]
+        self._seek_req = None
+
+    # ------------------------------------------------------------------ 파일 재생 조작
+    @property
+    def duration(self):
+        return self.total_frames / self.file_fps if self.total_frames else 0.0
+
+    @property
+    def position(self):
+        return self.pos_frame / self.file_fps if self.file_fps else 0.0
+
+    def seek(self, sec):
+        if self.is_file:
+            dur = self.duration
+            self._seek_req = max(0.0, min(float(sec), dur - 1.0 / self.file_fps if dur else float(sec)))
+
+    def set_paused(self, paused):
+        self.paused = bool(paused)
+        if not self.paused and self.ended:
+            self.ended = False
+            self.seek(self.ab[0] if self.loop_mode == "ab" and self.ab[0] is not None else 0.0)
+
+    def set_speed(self, speed):
+        self.speed = float(speed)
+
+    def set_loop_mode(self, mode):
+        self.loop_mode = mode if mode in ("all", "ab", "none") else "all"
+
+    def set_ab(self, a=None, b=None):
+        self.ab = [a, b]
+        if a is not None and b is not None and b < a:
+            self.ab = [b, a]
+
+    def _ab_valid(self):
+        a, b = self.ab
+        return a is not None and b is not None and b - a >= 0.2
 
     # ------------------------------------------------------------------
     def describe(self):
@@ -114,10 +166,15 @@ class VideoSource:
             int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH)),
             int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT)),
         )
+        if self.is_file:
+            fps = self.cap.get(cv2.CAP_PROP_FPS) or 0.0
+            self.file_fps = fps if 1 < fps <= 120 else 15.0
+            self.total_frames = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
         self.status = "수신 중"
         self.last_ok = time.time()
         self._running = True
-        self._thread = threading.Thread(target=self._loop, name="capture", daemon=True)
+        target = self._loop_file if self.is_file else self._loop_live
+        self._thread = threading.Thread(target=target, name="capture", daemon=True)
         self._thread.start()
         return True
 
@@ -133,18 +190,18 @@ class VideoSource:
         with self._lock:
             return self._frame, self._frame_id, self._frame_t
 
-    # ------------------------------------------------------------------
-    def _loop(self):
-        is_file = self.mode == "file" and not str(self.cfg.get("file", "")).lower().startswith(
-            ("rtsp://", "http://", "https://")
-        )
-        file_fps = 0.0
-        if is_file and self.cap is not None:
-            file_fps = self.cap.get(cv2.CAP_PROP_FPS) or 0.0
-            if file_fps <= 1 or file_fps > 120:
-                file_fps = 15.0
-        period = 1.0 / file_fps if is_file else 0.0
-        next_t = time.time()
+    def _publish(self, frame):
+        now = time.time()
+        with self._lock:
+            self._frame = frame
+            self._frame_id += 1
+            self._frame_t = now
+        self.last_ok = now
+        self.size = (frame.shape[1], frame.shape[0])
+        return now
+
+    # ------------------------------------------------------------------ 카메라 / 캡처보드 / RTSP
+    def _loop_live(self):
         fails = 0
         count = 0
         t_fps = time.time()
@@ -158,36 +215,83 @@ class VideoSource:
                 self.status = "수신 중"
             ok, frame = self.cap.read()
             if not ok or frame is None:
-                if is_file and self.cfg.get("loop", True):
-                    self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-                    ok, frame = self.cap.read()
-                if not ok or frame is None:
-                    fails += 1
-                    self.status = "영상 신호 없음"
-                    if fails > 30:
-                        self.cap.release()
-                        self.cap = None
-                        fails = 0
-                    time.sleep(0.05)
-                    continue
+                fails += 1
+                self.status = "영상 신호 없음"
+                if fails > 30:
+                    self.cap.release()
+                    self.cap = None
+                    fails = 0
+                time.sleep(0.05)
+                continue
             fails = 0
-            now = time.time()
-            with self._lock:
-                self._frame = frame
-                self._frame_id += 1
-                self._frame_t = now
-            self.last_ok = now
+            now = self._publish(frame)
             self.status = "수신 중"
-            self.size = (frame.shape[1], frame.shape[0])
             count += 1
             if now - t_fps >= 1.0:
                 self.fps = count / (now - t_fps)
                 count = 0
                 t_fps = now
-            if period:
-                next_t += period
-                delay = next_t - time.time()
-                if delay > 0:
-                    time.sleep(delay)
+
+    # ------------------------------------------------------------------ 영상 파일
+    def _seek_to_frame(self, idx):
+        idx = max(0, int(idx))
+        if self.total_frames:
+            idx = min(idx, self.total_frames - 1)
+        self.cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+        self.pos_frame = idx
+
+    def _loop_file(self):
+        next_t = time.time()
+        count = 0
+        t_fps = time.time()
+        while self._running:
+            if self._seek_req is not None:
+                sec, self._seek_req = self._seek_req, None
+                self._seek_to_frame(sec * self.file_fps)
+                self.ended = False
+                ok, frame = self.cap.read()
+                if ok and frame is not None:
+                    self._publish(frame)  # 일시정지 중에도 이동한 장면을 보여 줌
+                    self.pos_frame += 1
+                next_t = time.time()
+                continue
+            if self.paused or self.ended:
+                self.status = "재생 끝" if self.ended else "일시정지"
+                time.sleep(0.03)
+                next_t = time.time()
+                continue
+            if self.loop_mode == "ab" and self._ab_valid() and self.position >= self.ab[1]:
+                self._seek_to_frame(self.ab[0] * self.file_fps)
+            skip = int(round(self.speed)) - 1 if self.speed > 1 else 0
+            for _ in range(skip):
+                if self.cap.grab():
+                    self.pos_frame += 1
+            ok, frame = self.cap.read()
+            if not ok or frame is None:
+                if self.loop_mode == "ab" and self._ab_valid():
+                    self._seek_to_frame(self.ab[0] * self.file_fps)
+                elif self.loop_mode == "all":
+                    self._seek_to_frame(0)
                 else:
-                    next_t = time.time()
+                    self.ended = True
+                    continue
+                ok, frame = self.cap.read()
+                if not ok or frame is None:
+                    self.status = "영상을 읽을 수 없음"
+                    time.sleep(0.2)
+                    continue
+            self.pos_frame += 1
+            now = self._publish(frame)
+            self.status = f"재생 중 {self.speed:g}x" if self.speed != 1 else "재생 중"
+            count += 1
+            if now - t_fps >= 1.0:
+                self.fps = count / (now - t_fps)
+                count = 0
+                t_fps = now
+            period = 1.0 / (self.file_fps * min(1.0, self.speed))
+            next_t += period
+            delay = next_t - time.time()
+            if delay > 0:
+                time.sleep(delay)
+            else:
+                next_t = time.time()

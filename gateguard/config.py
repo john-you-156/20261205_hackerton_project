@@ -30,6 +30,8 @@ DEFAULTS = {
     # mode "color" = 빨간불(경고등) 색상 감지, "motion" = 움직임(침입) 감지
     "zones": [],
     "lines": [],
+    # 통과선(A-B, 꼬리물기)은 사용자 요청으로 꺼 둠. 다시 쓰려면 true
+    "features": {"lines": False},
     # 경보 조건: "each" = ROI 마다 따로 경보, "rules" = 아래 조합 규칙(AND/OR)으로만 경보 (gateguard/combine.py)
     "alarm_logic": {"mode": "each", "rules": []},  # {"id": 1, "name": "통과선 1", "p1": [x, y], "p2": [x, y], "allowed": "both"}
     "detect": {
@@ -78,13 +80,15 @@ DEFAULTS = {
         "station_name": "OO역 개찰구",
         "telegram_enabled": False,
         "telegram_token": "",
-        "telegram_chat_id": "",
+        "telegram_chat_id": "",          # 여러 명이면 쉼표로 구분
+        "telegram_chat_names": {},       # 채팅 ID → 이름 (표시용)
         "ntfy_enabled": False,
         "ntfy_server": "https://ntfy.sh",
         "ntfy_topic": "",
         "send_photo": True,
         "send_video": True,
         "notify_signal_lost": True,
+        "notify_arm": False,             # 감시 시작·중지도 알림
     },
 }
 

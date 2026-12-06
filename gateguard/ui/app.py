@@ -23,6 +23,8 @@ from ..pipeline import Monitor
 from ..combine import prune_members
 from .dialogs import AlarmRulesDialog, SettingsDialog, SourceDialog, ZoneDialog
 from .player import EventPlayer, FileClipSource, LiveClipSource
+from .playbar import PlaybackBar
+from .telegram_dialog import TelegramDialog
 
 DARK = "#1f2430"
 BTN = {"bg": "#2f3646", "fg": "white", "activebackground": "#465066", "activeforeground": "white",
@@ -97,6 +99,7 @@ class GateGuardApp:
         root.geometry("1280x760")
         root.minsize(980, 600)
         root.configure(bg=DARK)
+        self.lines_on = bool((config["features"] if "features" in config.data else {}).get("lines"))
         self._build()
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         root.bind("<space>", lambda _e: self.ack_alarm())
@@ -133,15 +136,17 @@ class GateGuardApp:
         calib_menu.add_command(label="보정 해제", command=self.clear_calib)
         self.calib_btn.configure(menu=calib_menu)
         self.calib_btn.pack(side="left", padx=3, pady=6)
-        button("■ 빨간불 ROI 박스", lambda: self.set_mode("rect"), fg="#ff8a8a")
-        button("◎ 켜짐 학습", lambda: self.start_learn(None), fg="#9fe0ff")
+        self.btn_rect = button("■ 빨간불 ROI 박스", lambda: self.toggle_mode("rect"), fg="#ff8a8a")
+        self.btn_learn = button("◎ 켜짐 학습", lambda: self.toggle_mode("learn"), fg="#9fe0ff")
         button("○ 정상 상태 학습", lambda: self.learn_off(None), fg="#9fe0ff")
-        button("━ 통과선(꼬리물기)", lambda: self.set_mode("line"), fg="#ffd84d")
+        if self.lines_on:
+            button("━ 통과선(꼬리물기)", lambda: self.set_mode("line"), fg="#ffd84d")
         button("ROI 전체 삭제", self.clear_rois)
         self.btn_freeze = button("⏸ 화면 정지", self.toggle_freeze)
         tk.Frame(bar, width=14, bg=DARK).pack(side="left")
         button("시험 경보", self.test_alarm)
         button("경보 조건", self.open_rules, fg="#ffb3b3")
+        self.btn_phone = button("휴대폰 알림", self.open_telegram, fg="#b3ffb3")
         button("설정", self.open_settings)
         button("녹화 폴더", lambda: open_path(self.monitor.records_root()))
         self.btn_update = button("⟳ 업데이트", self.run_update, fg="#9fe0ff")
@@ -153,6 +158,7 @@ class GateGuardApp:
         self.canvas = tk.Canvas(left, bg="black", highlightthickness=0, cursor="crosshair")
         self.canvas.pack(fill="both", expand=True)
         self.img_item = self.canvas.create_image(0, 0, anchor="nw")
+        self.playbar = PlaybackBar(left, lambda: self.monitor.source, on_log=self.log, before=self.canvas)
         self.placeholder = self.canvas.create_text(
             20, 20, anchor="nw", fill="#9aa3b5", font=("", 14),
             text="영상 소스를 연결하세요  (상단 '영상 소스' 버튼)")
@@ -178,7 +184,8 @@ class GateGuardApp:
         self.swatch.grid(row=0, column=0, rowspan=2, sticky="ns", padx=(0, 8))
         self.lbl_color = ttk.Label(colf, text="")
         self.lbl_color.grid(row=0, column=1, columnspan=2, sticky="w")
-        ttk.Button(colf, text="색상 범위 추출", command=self.start_pick).grid(row=1, column=1, sticky="w")
+        self.btn_pick = ttk.Button(colf, text="색상 범위 추출", command=lambda: self.toggle_mode("pick"))
+        self.btn_pick.grid(row=1, column=1, sticky="w")
         ttk.Button(colf, text="기본 빨강", command=self.reset_color).grid(row=1, column=2, sticky="w", padx=4)
         self._refresh_swatch()
 
@@ -186,10 +193,12 @@ class GateGuardApp:
         st.pack(fill="x")
         self.lbl_status = ttk.Label(st, text="", justify="left")
         self.lbl_status.pack(anchor="w")
-        cnt = ttk.LabelFrame(side, text="통과 집계", padding=6)
-        cnt.pack(fill="x", pady=(6, 0))
-        self.lbl_counts = ttk.Label(cnt, text="통과선 없음", justify="left")
-        self.lbl_counts.pack(anchor="w")
+        self.lbl_counts = None
+        if self.lines_on:
+            cnt = ttk.LabelFrame(side, text="통과 집계", padding=6)
+            cnt.pack(fill="x", pady=(6, 0))
+            self.lbl_counts = ttk.Label(cnt, text="통과선 없음", justify="left")
+            self.lbl_counts.pack(anchor="w")
 
         evf = ttk.LabelFrame(side, text="경보 이벤트 (더블클릭: 영상 재생)", padding=6)
         evf.pack(fill="both", expand=True, pady=(6, 0))
@@ -277,8 +286,8 @@ class GateGuardApp:
     # ------------------------------------------------------------------ 감시
     def toggle_arm(self):
         if not self.monitor.armed:
-            if not self.config["zones"] and not self.config["lines"]:
-                messagebox.showinfo("감시 시작", "먼저 '금지구역' 또는 '통과선'을 하나 이상 그려 주세요.", parent=self.root)
+            if not self.config["zones"] and not (self.lines_on and self.config["lines"]):
+                messagebox.showinfo("감시 시작", "먼저 '빨간불 ROI 박스'를 하나 이상 그려 주세요.", parent=self.root)
                 return
             if not self.monitor.notifier.enabled:
                 self.log("휴대폰 전송이 꺼져 있습니다. (설정 → 휴대폰 전송)")
@@ -305,7 +314,7 @@ class GateGuardApp:
         res = SettingsDialog(self.root, cfg).show()
         if not res:
             return
-        for key in ("detect", "color", "alarm", "record", "notify", "work_width"):
+        for key in ("detect", "color", "alarm", "record", "work_width"):
             self.config[key] = res[key]
         self.config.save()
         self.monitor.reload_settings()
@@ -322,7 +331,37 @@ class GateGuardApp:
         self.cancel_draw()
         self.mode = mode
         self.hint.configure(text=HINTS[mode], bg="#3b2f0b" if mode != "calib" else "#0b3b22")
-        self.canvas.configure(cursor="tcross" if mode in ("pick", "learn") else "crosshair")
+        self.canvas.configure(cursor="tcross" if mode in ("pick", "learn") else "crosshair",
+                              highlightthickness=3, highlightbackground="#f5c518")
+        self._refresh_mode_buttons()
+
+    def toggle_mode(self, mode):
+        """같은 버튼을 다시 누르면 설정 모드를 끝낸다."""
+        if self.mode == mode:
+            self.cancel_draw()
+        elif mode == "learn":
+            self.start_learn(None)
+        else:
+            self.set_mode(mode)
+
+    def _refresh_mode_buttons(self):
+        """지금 어떤 설정을 하는 중인지 해당 버튼을 노랗게 표시."""
+        active = {"bg": "#f5c518", "fg": "black", "activebackground": "#ffd84d", "activeforeground": "black"}
+        normal_fg = {"rect": "#ff8a8a", "learn": "#9fe0ff", "calib": "white"}
+        buttons = {"rect": getattr(self, "btn_rect", None), "learn": getattr(self, "btn_learn", None),
+                   "calib": getattr(self, "calib_btn", None)}
+        for mode, btn in buttons.items():
+            if btn is None:
+                continue
+            if self.mode == mode:
+                btn.configure(**active)
+                btn.configure(text=btn.cget("text").split("  ")[0] + "  (설정 중)")
+            else:
+                btn.configure(bg=BTN["bg"], fg=normal_fg[mode], activebackground=BTN["activebackground"],
+                              activeforeground="white")
+                btn.configure(text=(btn.cget("text") or "").split("  ")[0])
+        if getattr(self, "btn_pick", None) is not None:
+            self.btn_pick.configure(text="▶ 추출 중… (다시 누르면 취소)" if self.mode == "pick" else "색상 범위 추출")
 
     def cancel_draw(self):
         if self.mode == "calib":
@@ -333,8 +372,9 @@ class GateGuardApp:
         self.press_xy = None
         self.learn_target = None
         self.canvas.delete("draft")
-        self.canvas.configure(cursor="crosshair")
+        self.canvas.configure(cursor="crosshair", highlightthickness=0)
         self.hint.configure(text=HINTS["view"], bg="#11141b")
+        self._refresh_mode_buttons()
 
     def start_calib(self):
         if self.frozen:
@@ -682,7 +722,9 @@ class GateGuardApp:
         self.mode = "view"
         self.draft = []
         self.canvas.delete("draft")
+        self.canvas.configure(highlightthickness=0)
         self.hint.configure(text=HINTS["view"], bg="#11141b")
+        self._refresh_mode_buttons()
 
     def _redraw_draft(self):
         c = self.canvas
@@ -710,7 +752,7 @@ class GateGuardApp:
                 c.create_text(x + 10, y - 10, text=str(i + 1), fill=color, font=("", 12, "bold"), tags="draft")
 
     def _hit_test(self, x, y):
-        for ln in reversed(self.config["lines"]):
+        for ln in reversed(self.config["lines"] if self.lines_on else []):
             a = self._to_canvas(ln["p1"])
             b = self._to_canvas(ln["p2"])
             if geo.dist_point_segment((x, y), a, b) <= 10:
@@ -795,16 +837,37 @@ class GateGuardApp:
             self.reset_learning(rid)
 
     def open_rules(self):
-        if not (self.config["zones"] or self.config["lines"]):
-            messagebox.showinfo("경보 조건", "먼저 빨간불 ROI 박스나 통과선을 그려 주세요.", parent=self.root)
+        if not self.config["zones"]:
+            messagebox.showinfo("경보 조건", "먼저 빨간불 ROI 박스를 그려 주세요.", parent=self.root)
             return
-        res = AlarmRulesDialog(self.root, self.config.snapshot()).show()
+        snap = self.config.snapshot()
+        if not self.lines_on:
+            snap["lines"] = []
+        res = AlarmRulesDialog(self.root, snap).show()
         if not res:
             return
         self.config["alarm_logic"] = res
         self.config.save()
         self.monitor.rois_changed()
         self.log(self._logic_status())
+
+    # ------------------------------------------------------------------ 휴대폰 알림
+    def _phone_status(self, n):
+        from ..notifier import parse_chat_ids
+
+        people = len(parse_chat_ids(n.get("telegram_chat_id")))
+        if n.get("telegram_enabled") and n.get("telegram_token") and people:
+            return f"휴대폰 알림: 텔레그램 ON ({people}명)"
+        return "휴대폰 알림: OFF (위쪽 '휴대폰 알림'에서 설정)"
+
+    def open_telegram(self):
+        res = TelegramDialog(self.root, self.config["notify"], frame_getter=self.monitor.get_clean).show()
+        if not res:
+            return
+        self.config["notify"] = res
+        self.config.save()
+        self.monitor.reload_settings()
+        self.log(self._phone_status(res))
 
     def _logic_status(self):
         logic = self.config["alarm_logic"] if "alarm_logic" in self.config.data else {}
@@ -843,6 +906,9 @@ class GateGuardApp:
             self._drain_queue()
             self._update_video()
             now = time.time()
+            if now - getattr(self, "_play_t", 0.0) > 0.2:
+                self._play_t = now
+                self.playbar.refresh()
             if now - self._status_t > 0.5:
                 self._status_t = now
                 self._update_status()
@@ -919,15 +985,16 @@ class GateGuardApp:
             f"감시: {'● 감시 중' if m.armed else '○ 대기'}",
             f"AI 확인: {m.ai_status}",
             self._logic_status(),
-            f"전송: 텔레그램 {'ON' if n['telegram_enabled'] else 'OFF'} / ntfy {'ON' if n['ntfy_enabled'] else 'OFF'}",
+            self._phone_status(n),
         ]
         self.lbl_status.configure(text="\n".join(lines))
-        rules = m.rules.line_rules if m.rules else []
-        if rules:
-            self.lbl_counts.configure(text="\n".join(
-                f"{r.name}:  A→B {r.counts['AtoB']}   B→A {r.counts['BtoA']}" for r in rules))
-        else:
-            self.lbl_counts.configure(text="통과선 없음")
+        if self.lbl_counts is not None:
+            rules = m.rules.line_rules if m.rules else []
+            if rules:
+                self.lbl_counts.configure(text="\n".join(
+                    f"{r.name}:  A→B {r.counts['AtoB']}   B→A {r.counts['BtoA']}" for r in rules))
+            else:
+                self.lbl_counts.configure(text="통과선 없음")
 
     def _blink(self):
         try:
