@@ -9,8 +9,8 @@
                     - 같은 방향 통과가 짧은 간격으로 두 번 → '꼬리물기 의심'
                     - (선택) 허용하지 않은 방향으로 통과 → '역방향 통과'
 3) (선택) 움직임 ROI : ROI 감지 방식을 '움직임'으로 바꾸면 사람이 들어가면 안 되는 곳의 침입 감지.
-4) 연속 입장 박스    : 통로 위 박스 + 들어가는 방향. 정해진 시간 안에 정해진 인원 이상 들어가면
-                    '연속 입장(꼬리물기 의심)'. (EntryRule)
+4) 연속 입장 박스    : 통로 위 박스 + 진행 방향(한 방향 또는 양방향). 같은 방향으로 정해진 시간 안에
+                    정해진 인원 이상 지나가면 '연속 입장(꼬리물기 의심)'. (EntryRule)
 
 움직임은 배경차분(MOG2)으로 구한다. CPU 가 약한 L540 에서도 돌도록 판정은 축소 영상에서 한다.
 """
@@ -333,43 +333,69 @@ class ColorRule:
 
 ENTRY_DIRS = {"right": (1.0, 0.0), "left": (-1.0, 0.0), "down": (0.0, 1.0), "up": (0.0, -1.0)}
 ENTRY_DIR_LABELS = {"right": "→ 오른쪽으로", "left": "← 왼쪽으로", "down": "↓ 아래로", "up": "↑ 위로"}
+ARROWS = {"right": "→", "left": "←", "down": "↓", "up": "↑"}
+OPPOSITE = {"right": "left", "left": "right", "down": "up", "up": "down"}
 
 
 def guess_entry_dir(points):
-    """박스 모양으로 들어가는 방향 추정: 가로로 길면 →, 세로로 길면 ↓."""
+    """박스 모양으로 진행 방향 추정: 가로로 길면 →, 세로로 길면 ↓."""
     xs = [p[0] for p in points]
     ys = [p[1] for p in points]
     return "right" if (max(xs) - min(xs)) >= (max(ys) - min(ys)) else "down"
 
 
+def entry_arrow(zone):
+    """화면·목록 표시용 방향 기호: 양방향이면 ↔/↕."""
+    d = zone.get("direction") if zone.get("direction") in ENTRY_DIRS else "right"
+    if zone.get("bidirectional"):
+        return "↔" if d in ("right", "left") else "↕"
+    return ARROWS[d]
+
+
 class _Track:
-    __slots__ = ("pos", "s", "min_s", "max_s", "last_t", "counted", "max_len", "split")
+    __slots__ = ("pos", "vel", "hits", "s", "min_s", "max_s", "last_t", "counted", "max_len", "split")
 
     def __init__(self, pos, s, t, length):
         self.pos = pos
+        self.vel = np.zeros(2, np.float32)  # det px/초
+        self.hits = 1
         self.s = s
         self.min_s = s
         self.max_s = s
         self.last_t = t
-        self.counted = None  # None / "in" / "out"
+        self.counted = None  # None / "in"(화살표 방향) / "out"(반대 방향)
         self.max_len = length
         self.split = False
 
+    def predict(self, t):
+        return self.pos + self.vel * min(0.5, max(0.0, t - self.last_t))
+
+    def move(self, pos, t):
+        dt = t - self.last_t
+        if dt > 1e-3:
+            inst = (pos - self.pos) / dt
+            self.vel = inst if self.hits == 1 else self.vel * 0.5 + inst * 0.5
+        self.pos = pos
+        self.hits += 1
+        self.last_t = t
+
 
 class EntryRule:
-    """연속 입장 박스: 통로 위 박스 + 들어가는 방향.
+    """연속 입장 박스: 통로 위 박스 + 진행 방향.
 
-    박스 안 움직임 덩어리(사람)를 따라가다가, 박스 가운데를 화살표 방향으로 넘어가면 '1명 입장'.
-    정해진 시간(window_sec) 안에 정해진 인원(min_people) 이상 들어가면 '연속 입장' 경보.
-    반대 방향으로 넘어가는 사람은 '나감'으로만 센다.
+    박스 안 움직임 덩어리(사람)를 따라가다가 박스 가운데 선을 넘어가면 그 방향으로 '1명 통과'.
+    - 한 방향 박스: 화살표 방향(in)만 경보 대상, 반대 방향(out)은 세기만 한다.
+    - 양방향 박스(bidirectional): 두 방향을 따로 세고, 어느 쪽이든 '같은 방향'으로
+      window_sec 안에 min_people 명 이상 지나가면 경보.
+    - 반대 방향으로 누가 지나가면 그 앞의 연속은 끊긴다(한 사람 지나간 뒤 맞은편에서 오는 것은 정상).
     두 사람이 바짝 붙어 한 덩어리로 보이면: 지금까지 지나간 사람들의 보통 길이(진행 방향)보다
     SPLIT_RATIO 배 이상 긴 덩어리를 2명으로 본다(5명 이상 지나간 뒤부터, 끌 수 있음).
     """
 
     HYST = 0.15       # 가운데선 앞뒤 여유(박스 길이 절반 대비) — 선 위에서 흔들리는 것은 세지 않음
     LOST_SEC = 0.7    # 이 시간 동안 안 보이면 사라진 사람
-    MIN_GAP = 0.25    # 한 박스에서 이보다 짧은 간격의 입장은 같은 사람(몸이 갈라져 보인 것)
-    SPLIT_RATIO = 1.7  # 보통 1명 길이의 이 배 이상인 덩어리 = 붙어서 들어온 2명
+    MIN_GAP = 0.25    # 같은 방향으로 이보다 짧은 간격의 통과는 같은 사람(몸이 갈라져 보인 것)
+    SPLIT_RATIO = 1.7  # 보통 1명 길이의 이 배 이상인 덩어리 = 붙어서 지나간 2명
     SPLIT_MIN_SAMPLES = 5
 
     def __init__(self, zone, det_w, det_h, params):
@@ -378,6 +404,9 @@ class EntryRule:
         self.name = zone.get("name") or f"연속입장 {self.id}"
         self.direction = zone.get("direction") if zone.get("direction") in ENTRY_DIRS else guess_entry_dir(
             zone["points"])
+        self.bidirectional = bool(zone.get("bidirectional", False))
+        self.arrows = {"in": ARROWS[self.direction], "out": ARROWS[OPPOSITE[self.direction]]}
+        self.watch = ("in", "out") if self.bidirectional else ("in",)
         self.d = np.array(ENTRY_DIRS[self.direction], np.float32)
         self.min_people = max(2, int(zone.get("min_people", 2)))
         self.window = max(0.2, float(zone.get("window_sec", params.get("tailgate_sec", 1.3))))
@@ -398,22 +427,32 @@ class EntryRule:
         self.match_dist = max(12.0, self.half * 0.9)
         self.tracks = []
         self.blobs = []  # 화면 표시용 (det 좌표 중심)
-        self.entries = collections.deque()
+        self.passes = {"in": collections.deque(), "out": collections.deque()}  # 방향별 최근 통과 시각
         self.counts = {"in": 0, "out": 0}
-        self.last_entry = -1e9
-        self.last_gap = None
+        self.last_pass = {"in": -1e9, "out": -1e9}
+        self.last_entry = -1e9   # 마지막 통과 시각(방향 무관)
+        self.last_gap = None     # 최근 '같은 방향' 연속 통과 간격
+        self.gap_t = -1e9
         self.last_fire = -1e9
         self.alert_until = 0.0
-        self.recent = 0  # 최근 window_sec 안 입장 수
         self.split_on = bool(zone.get("split_merged", True))
         self.lengths = collections.deque(maxlen=40)  # 1명으로 지나간 덩어리 길이(보통 길이 학습)
-        self.last_detail = ""
+        self.notes = {}
 
     @property
     def person_len(self):
         if len(self.lengths) < self.SPLIT_MIN_SAMPLES:
             return None
         return float(np.median(self.lengths))
+
+    @property
+    def recent(self):
+        return max(len(self.passes[k]) for k in self.watch)
+
+    def count_text(self):
+        if self.bidirectional:
+            return f"{self.arrows['in']}{self.counts['in']} {self.arrows['out']}{self.counts['out']}"
+        return f"입장 {self.counts['in']}"
 
     def _find_blobs(self, fg):
         x1, y1, x2, y2 = self.rect
@@ -431,23 +470,30 @@ class EntryRule:
     def _s(self, pos):
         return float(np.dot(pos - self.center, self.d)) / self.half
 
-    def _enter(self, t, note=""):
-        self.counts["in"] += 1
-        if self.last_entry > -1e8:
-            self.last_gap = t - self.last_entry
+    def _pass(self, way, t, note=""):
+        """way 방향으로 1명 통과. 반대 방향의 연속은 끊는다."""
+        self.counts[way] += 1
+        other = "out" if way == "in" else "in"
+        if self.last_pass[way] > max(-1e8, self.last_pass[other]):  # 사이에 반대 방향 통과가 없을 때만
+            self.last_gap = t - self.last_pass[way]
+            self.gap_t = t
+        self.last_pass[way] = t
         self.last_entry = t
-        self.entries.append(t)
+        self.passes[way].append(t)
+        self.passes[other].clear()
         if note:
-            self.last_detail = note
+            self.notes[way] = note
 
     def update(self, fg, t):
         found = self._find_blobs(fg)
         blobs = [b for b, _len in found]
         self.blobs = blobs
-        # 가까운 것끼리 짝짓기(이미 있는 사람 ↔ 이번 덩어리)
+        # 가까운 것끼리 짝짓기(이미 있는 사람의 '예상 위치' ↔ 이번 덩어리).
+        # 예상 위치를 쓰므로 막 박스를 빠져나간 사람이 맞은편에서 들어오는 사람과 섞이지 않는다.
+        preds = [tr.predict(t) for tr in self.tracks]
         pairs = sorted(
-            ((float(np.linalg.norm(tr.pos - b)), ti, bi)
-             for ti, tr in enumerate(self.tracks) for bi, b in enumerate(blobs)),
+            ((float(np.linalg.norm(preds[ti] - b)), ti, bi)
+             for ti in range(len(self.tracks)) for bi, b in enumerate(blobs)),
             key=lambda p: p[0])
         used_t, used_b = set(), set()
         for dist, ti, bi in pairs:
@@ -456,62 +502,67 @@ class EntryRule:
             used_t.add(ti)
             used_b.add(bi)
             tr = self.tracks[ti]
-            tr.pos = blobs[bi]
+            tr.move(blobs[bi], t)
             tr.s = self._s(tr.pos)
             tr.min_s = min(tr.min_s, tr.s)
             tr.max_s = max(tr.max_s, tr.s)
             tr.max_len = max(tr.max_len, found[bi][1])
-            tr.last_t = t
         for bi, (b, length) in enumerate(found):
             if bi not in used_b:
                 self.tracks.append(_Track(b, self._s(b), t, length))
         alive = []
         for tr in self.tracks:
-            if t - tr.last_t <= self.LOST_SEC:
+            gone = t - tr.last_t > self.LOST_SEC or (tr.last_t < t and abs(self._s(tr.predict(t))) > 1.3)
+            if not gone:
                 alive.append(tr)
-            elif tr.counted == "in" and not tr.split:
+            elif tr.counted and not tr.split:
                 self.lengths.append(tr.max_len)  # 1명으로 지나간 덩어리 → 보통 길이 학습
         self.tracks = alive
 
-        entered = 0
-        self.last_detail = ""
+        moved = set()
+        self.notes = {}
         plen = self.person_len if self.split_on else None
         for tr in self.tracks:
             if tr.counted is None:
+                way = None
                 if tr.min_s <= -self.HYST and tr.s >= self.HYST:
-                    tr.counted = "in"
-                    if t - self.last_entry >= self.MIN_GAP:
-                        entered += 1
-                        self._enter(t)
+                    way = "in"
                 elif tr.max_s >= self.HYST and tr.s <= -self.HYST:
-                    tr.counted = "out"
-                    self.counts["out"] += 1
-            if tr.counted == "in" and not tr.split and plen and tr.max_len >= plen * self.SPLIT_RATIO:
+                    way = "out"
+                if way:
+                    tr.counted = way
+                    if t - self.last_pass[way] >= self.MIN_GAP:
+                        moved.add(way)
+                        self._pass(way, t)
+            if tr.counted and not tr.split and plen and tr.max_len >= plen * self.SPLIT_RATIO:
                 tr.split = True  # 바짝 붙은 두 사람이 한 덩어리로 보인 것
-                entered += 1
-                self._enter(t, f"붙어서 한 덩어리로 입장(보통 1명 길이의 {tr.max_len / plen:.1f}배)")
+                moved.add(tr.counted)
+                self._pass(tr.counted, t, f"붙어서 한 덩어리로 통과(보통 1명 길이의 {tr.max_len / plen:.1f}배)")
+        for q in self.passes.values():
+            while q and t - q[0] > self.window:
+                q.popleft()
         event = None
-        while self.entries and t - self.entries[0] > self.window:
-            self.entries.popleft()
-        self.recent = len(self.entries)
-        if entered and self.recent >= self.min_people and t - self.last_fire >= self.cooldown:
-            span = self.entries[-1] - self.entries[-self.min_people]
-            how = self.last_detail or f"{span:.2f}초 사이 연속 입장"
-            event = {
-                "type": "entry",
-                "rule": "entry",
-                "rule_id": self.id,
-                "name": self.name,
-                "detail": f"{ENTRY_DIR_LABELS[self.direction].split()[0]} {self.recent}명, {how}"
-                          f" (기준 {self.min_people}명/{self.window:g}초)",
-                "needs_ai": False,
-            }
+        for way in self.watch:
+            q = self.passes[way]
+            if way in moved and len(q) >= self.min_people and t - self.last_fire >= self.cooldown:
+                span = q[-1] - q[-self.min_people]
+                how = self.notes.get(way) or f"{span:.2f}초 사이 같은 방향 연속 통과"
+                event = {
+                    "type": "entry",
+                    "rule": "entry",
+                    "rule_id": self.id,
+                    "name": self.name,
+                    "detail": f"{self.arrows[way]} {len(q)}명, {how} (기준 {self.min_people}명/{self.window:g}초)",
+                    "needs_ai": False,
+                }
+                break
         return event
 
     def accept(self, t):
         self.last_fire = t
         self.alert_until = t + 3.0
-        self.entries.clear()  # 같은 무리로 다시 경보하지 않게
+        for q in self.passes.values():
+            q.clear()  # 같은 무리로 다시 경보하지 않게
 
     def reject(self, _t):
         pass

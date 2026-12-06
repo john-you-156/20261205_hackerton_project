@@ -241,6 +241,8 @@ def draw_entry(frame, zone, pts, rule, now):
     tail = (int(cx - dx * half), int(cy - dy * half))
     tip = (int(cx + dx * half), int(cy + dy * half))
     cv2.arrowedLine(frame, tail, tip, color, 3, cv2.LINE_AA, tipLength=0.3)
+    if (rule.bidirectional if rule is not None else zone.get("bidirectional")):
+        cv2.arrowedLine(frame, tip, tail, color, 3, cv2.LINE_AA, tipLength=0.3)  # 양방향 ↔
     if rule is not None:
         sx = frame.shape[1] / float(rule.scale[0])
         sy = frame.shape[0] / float(rule.scale[1])
@@ -248,10 +250,10 @@ def draw_entry(frame, zone, pts, rule, now):
             cv2.circle(frame, (int(b[0] * sx), int(b[1] * sy)), 6, (255, 220, 80), -1, cv2.LINE_AA)
     label = zone.get("name") or f"연속입장 {zone['id']}"
     if rule is not None:
-        label += f"  입장 {rule.counts['in']}"
-        if rule.last_gap is not None and now - rule.last_entry < 10:
-            label += f" (간격 {rule.last_gap:.1f}초)"
-        label += f"  기준 {rule.min_people}명/{rule.window:g}초"
+        label += f"  {rule.count_text()}"
+        if rule.last_gap is not None and rule.last_gap < 10 and now - rule.gap_t < 10:
+            label += f" · 간격 {rule.last_gap:.1f}초"
+        label += f" · 기준 {rule.min_people}명/{rule.window:g}초"
     top = pts[np.argmin(pts[:, 1])]
     TEXT.put(frame, label, (top[0], top[1] - 4), 14, WHITE, (20, 90, 170) if not alert else RED, anchor="lb")
 

@@ -6,6 +6,7 @@ from tkinter import colorchooser, filedialog, messagebox, ttk
 
 from ..capture import probe_devices
 from ..colorutil import DEFAULT_RED_HSV, hsv_to_bgr, hsv_to_hex, rgb_to_hsv
+from ..detector import entry_arrow
 from ..paths import resource
 
 RESOLUTIONS = ["640x480", "1280x720", "1920x1080"]
@@ -493,18 +494,36 @@ class ZoneDialog(_Modal):
 
 
 # ---------------------------------------------------------------------- 연속 입장 박스
-ENTRY_DIR_CHOICES = [("right", "→ 오른쪽으로"), ("left", "← 왼쪽으로"), ("down", "↓ 아래로"), ("up", "↑ 위로")]
+ENTRY_DIR_CHOICES = [("both_h", "↔ 양방향 (왼쪽·오른쪽 모두)"), ("both_v", "↕ 양방향 (위·아래 모두)"),
+                     ("right", "→ 한 방향: 오른쪽으로"), ("left", "← 한 방향: 왼쪽으로"),
+                     ("down", "↓ 한 방향: 아래로"), ("up", "↑ 한 방향: 위로")]
+
+
+def entry_choice(zone):
+    d = zone.get("direction", "right")
+    if zone.get("bidirectional"):
+        return "both_h" if d in ("right", "left") else "both_v"
+    return d
+
+
+def entry_from_choice(choice):
+    """선택 → (direction, bidirectional)."""
+    if choice == "both_h":
+        return "right", True
+    if choice == "both_v":
+        return "down", True
+    return choice, False
 
 
 class EntryDialog(_Modal):
-    """연속 입장 박스 한 개의 조건: 들어가는 방향 + ○초 안에 ○명."""
+    """연속 입장 박스 한 개의 조건: 진행 방향(양방향/한 방향) + ○초 안에 ○명."""
 
     def __init__(self, parent, zone, new=False):
         super().__init__(parent, ("연속 입장 박스 만들기 - " if new else "연속 입장 조건 - ") + zone.get("name", ""))
         self.zone = dict(zone)
         self.v = {
             "name": tk.StringVar(value=zone.get("name", "")),
-            "dir": tk.StringVar(value=zone.get("direction", "right")),
+            "dir": tk.StringVar(value=entry_choice(zone)),
             "people": tk.IntVar(value=int(zone.get("min_people", 2))),
             "window": tk.DoubleVar(value=float(zone.get("window_sec", 1.3))),
             "split": tk.BooleanVar(value=bool(zone.get("split_merged", True))),
@@ -513,13 +532,13 @@ class EntryDialog(_Modal):
         f.pack(fill="both", expand=True)
         r = 0
         if new:
-            ttk.Label(f, text="사람이 이 박스를 지나 들어가는 방향을 골라 주세요.", font=("", 11, "bold")).grid(
+            ttk.Label(f, text="이 통로로 사람이 지나가는 방향을 골라 주세요.", font=("", 11, "bold")).grid(
                 row=r, column=0, columnspan=3, sticky="w", pady=(0, 8))
             r += 1
         ttk.Label(f, text="이름").grid(row=r, column=0, sticky="w", pady=3)
         ttk.Entry(f, textvariable=self.v["name"], width=26).grid(row=r, column=1, columnspan=2, sticky="w")
         r += 1
-        ttk.Label(f, text="들어가는 방향\n(화면 기준)").grid(row=r, column=0, sticky="nw", pady=3)
+        ttk.Label(f, text="지나가는 방향\n(화면 기준)").grid(row=r, column=0, sticky="nw", pady=3)
         box = ttk.Frame(f)
         box.grid(row=r, column=1, sticky="nw")
         for value, label in ENTRY_DIR_CHOICES:
@@ -536,11 +555,12 @@ class EntryDialog(_Modal):
         ttk.Spinbox(box, from_=0.3, to=10, increment=0.1, textvariable=self.v["window"], width=5).pack(side="left")
         ttk.Label(box, text="초 안에").pack(side="left", padx=(2, 8))
         ttk.Spinbox(box, from_=2, to=10, increment=1, textvariable=self.v["people"], width=4).pack(side="left")
-        ttk.Label(box, text="명 이상 들어가면 경보").pack(side="left", padx=2)
+        ttk.Label(box, text="명 이상 같은 방향으로 지나가면 경보").pack(side="left", padx=2)
         r += 1
         ttk.Label(f, foreground="#555", justify="left", text=(
-            "예) 1.3초 안에 2명 → 앞사람 바로 뒤에 붙어 들어가면 경보, 혼자 지나가면 경보 없음\n"
-            "· 반대 방향(나오는 사람)은 세지 않습니다\n"
+            "예) 1.3초 안에 2명 → 앞사람 바로 뒤에 붙어 같은 방향으로 지나가면 경보, 혼자 지나가면 경보 없음\n"
+            "· 양방향: 양쪽을 따로 셉니다. 한 사람이 지나간 뒤 맞은편에서 오는 사람은 정상(경보 없음)\n"
+            "· 한 방향: 화살표 방향만 경보 대상, 반대 방향은 세기만 합니다\n"
             "· 박스는 통로 하나에 하나씩, 게이트 통로를 덮도록 그려 주세요")).grid(
             row=r, column=0, columnspan=3, sticky="w", pady=(2, 6))
         r += 1
@@ -561,7 +581,7 @@ class EntryDialog(_Modal):
         c = self.cv
         c.delete("all")
         c.create_rectangle(30, 20, 170, 100, outline="#ff9b3d", width=2)
-        d = self.v["dir"].get()
+        d, both = entry_from_choice(self.v["dir"].get())
         if d in ("right", "left"):
             c.create_line(100, 24, 100, 96, fill="#ff9b3d", dash=(4, 3))
             a, b = ((60, 60), (140, 60)) if d == "right" else ((140, 60), (60, 60))
@@ -570,8 +590,9 @@ class EntryDialog(_Modal):
             c.create_line(34, 60, 166, 60, fill="#ff9b3d", dash=(4, 3))
             a, b = ((100, 32), (100, 88)) if d == "down" else ((100, 88), (100, 32))
             ent = (100, 10) if d == "down" else (100, 112)
-        c.create_line(*a, *b, fill="#ff9b3d", width=4, arrow="last", arrowshape=(12, 14, 5))
-        c.create_text(*ent, text="입구", fill="#dddddd", font=("", 8))
+        c.create_line(*a, *b, fill="#ff9b3d", width=4, arrow="both" if both else "last", arrowshape=(12, 14, 5))
+        if not both:
+            c.create_text(*ent, text="입구", fill="#dddddd", font=("", 8))
 
     def _num(self, key, cast, default):
         try:
@@ -582,7 +603,7 @@ class EntryDialog(_Modal):
     def ok(self):
         z = self.zone
         z["name"] = self.v["name"].get().strip() or z.get("name", "")
-        z["direction"] = self.v["dir"].get()
+        z["direction"], z["bidirectional"] = entry_from_choice(self.v["dir"].get())
         z["min_people"] = max(2, min(10, self._num("people", int, 2)))
         z["window_sec"] = round(max(0.3, min(10.0, self._num("window", float, 1.3))), 2)
         z["split_merged"] = bool(self.v["split"].get())
@@ -628,7 +649,7 @@ class RuleEditor(_Modal):
             var = tk.BooleanVar(value=("zones", z["id"]) in members)
             self.zone_vars[z["id"]] = var
             if z.get("mode") == "entry":
-                arrow = dict(ENTRY_DIR_CHOICES).get(z.get("direction", "right"), "→").split()[0]
+                arrow = entry_arrow(z)
                 kind = f"연속 입장 {arrow} {z.get('min_people', 2)}명/{z.get('window_sec', 1.3):g}초"
                 mark = "▣"
             else:

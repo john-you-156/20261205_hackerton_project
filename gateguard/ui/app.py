@@ -21,7 +21,7 @@ from ..config import Config
 from ..paths import base_dir, data_dir
 from ..pipeline import Monitor
 from ..combine import prune_members
-from ..detector import guess_entry_dir
+from ..detector import entry_arrow, guess_entry_dir
 from .dialogs import AlarmRulesDialog, EntryDialog, SettingsDialog, SourceDialog, ZoneDialog
 from .player import EventPlayer, FileClipSource, LiveClipSource
 from .playbar import PlaybackBar
@@ -40,7 +40,7 @@ HINTS = {
              "박스가 없으면 자동으로 만들어집니다 (Esc 취소)",
     "pick": "색상 범위 추출(학습 안 된 박스용 기본 색): 불빛 부분을 드래그로 감싸세요 (Esc 취소)",
     "entry": "연속 입장 박스: 게이트 통로(사람이 지나가는 길)를 덮도록 드래그하세요. 통로 하나에 박스 하나. "
-             "다 그리면 들어가는 방향을 고릅니다 (Esc 취소)",
+             "다 그리면 지나가는 방향(양방향/한 방향)을 고릅니다 (Esc 취소)",
     "line": "통과선: 통로를 가로질러 드래그(또는 두 점 클릭). A쪽→B쪽이 통과 방향 기준이 됩니다 (Esc 취소)",
     "calib": "화면 보정: CCTV 화면(또는 분할화면 한 칸)의 네 모서리를 클릭 (Esc 취소)",
 }
@@ -267,7 +267,7 @@ class GateGuardApp:
             "- 장치 번호(0, 1, 2…)를 바꿔 보세요", parent=self.root)
 
     def setup_demo(self):
-        path = os.path.join(data_dir("demo"), "demo_gate.mp4")
+        path = os.path.join(data_dir("demo"), demo.VIDEO_NAME)
         if not os.path.exists(path):
             self.canvas.itemconfigure(self.placeholder, text="시연용 합성 영상 만드는 중…")
             self.root.update_idletasks()
@@ -283,7 +283,7 @@ class GateGuardApp:
         src = dict(self.config["source"])
         src.update({"mode": "file", "file": path, "loop": True})
         self.connect(src)
-        self.log("시연 모드: 합성 개찰구 영상 (꼬리물기·역방향·뛰어넘기 장면 포함)")
+        self.log("시연 모드: 합성 개찰구 영상 (경고등 2회, 같은 방향 연속 통과 → / ← 각 1회)")
 
     # ------------------------------------------------------------------ 감시
     def toggle_arm(self):
@@ -515,7 +515,7 @@ class GateGuardApp:
         n = sum(1 for z in self.config["zones"] if z.get("mode") == "entry") + 1
         pts = [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]
         zone = {"id": zid, "name": f"{n}번 통로 연속입장", "mode": "entry", "points": pts,
-                "direction": guess_entry_dir(pts), "min_people": 2,
+                "direction": guess_entry_dir(pts), "bidirectional": True, "min_people": 2,
                 "window_sec": float(self.config["detect"].get("tailgate_sec", 1.3)), "split_merged": True}
         self.cancel_draw()
         res = EntryDialog(self.root, zone, new=True).show()
@@ -529,8 +529,8 @@ class GateGuardApp:
 
     @staticmethod
     def _entry_text(zone):
-        arrow = {"right": "→", "left": "←", "down": "↓", "up": "↑"}.get(zone.get("direction"), "→")
-        return (f"들어가는 방향 {arrow}, {zone.get('window_sec', 1.3):g}초 안 "
+        way = "양방향" if zone.get("bidirectional") else "한 방향"
+        return (f"{way} {entry_arrow(zone)}, 같은 방향으로 {zone.get('window_sec', 1.3):g}초 안 "
                 f"{zone.get('min_people', 2)}명 이상이면 경보")
 
     def edit_entry(self, rid):
@@ -818,7 +818,8 @@ class GateGuardApp:
         menu.add_command(label=item.get("name", ""), state="disabled")
         menu.add_separator()
         if kind == "zones" and item.get("mode") == "entry":
-            menu.add_command(label="연속 입장 조건 설정… (방향·몇 초 안 몇 명)", command=lambda: self.edit_entry(rid))
+            menu.add_command(label="연속 입장 조건 설정… (양방향/한 방향·몇 초 안 몇 명)",
+                             command=lambda: self.edit_entry(rid))
             menu.add_command(label="이름 변경…", command=lambda: self._rename(kind, rid))
             menu.add_separator()
             menu.add_command(label="삭제", command=lambda: self._delete(kind, rid))
@@ -1050,9 +1051,12 @@ class GateGuardApp:
         if self.lbl_counts is not None:
             rows = []
             for r in (m.rules.entry_rules if m.rules else []):
-                row = f"{r.name}: 입장 {r.counts['in']}명  나감 {r.counts['out']}명"
+                if r.bidirectional:
+                    row = f"{r.name}: {r.arrows['in']} {r.counts['in']}명  {r.arrows['out']} {r.counts['out']}명"
+                else:
+                    row = f"{r.name}: 입장 {r.counts['in']}명  (반대 {r.counts['out']}명)"
                 if r.last_gap is not None:
-                    row += f"\n   최근 간격 {r.last_gap:.1f}초  (경보: {r.window:g}초 안 {r.min_people}명)"
+                    row += f"\n   최근 같은 방향 간격 {r.last_gap:.1f}초  (경보: {r.window:g}초 안 {r.min_people}명)"
                 rows.append(row)
             if self.lines_on:
                 rows += [f"{r.name}:  A→B {r.counts['AtoB']}   B→A {r.counts['BtoA']}"

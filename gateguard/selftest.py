@@ -9,8 +9,9 @@
   4) 조합 규칙      : AND(1번+2번 경고등, 6초), OR(1번 또는 3번 경고등),
                       OR(2번 통로 연속입장 또는 3번 경고등) 는 경보 /
                       AND(1번+2번, 3초)·AND(3번 포함)·AND(1번 경고등+1번 통로 연속입장) 은 경보 없음
-  5) 연속 입장 박스 : 2번 통로 두 사람(0.75초 간격) → 경보 / 반대 방향 박스·0.5초 기준 박스·
-                      1번 통로(11초 간격) → 경보 없음, 입장 인원 수도 확인
+  5) 연속 입장 박스 : 2번 통로 → 두 사람(0.75초 간격), 1번 통로 ← 두 사람(0.7초 간격)
+                      → 한 방향 박스는 자기 방향만, 양방향 박스는 양쪽 모두 경보 /
+                      반대 방향 박스·0.5초 기준 박스·1번 통로 → (11초 간격) 경보 없음, 방향별 인원 수도 확인
 """
 import os
 import queue
@@ -75,7 +76,7 @@ def _run(cfg, video):
     for rule in mon.rules.line_rules:
         print(f"  {rule.name}: A→B {rule.counts['AtoB']}회, B→A {rule.counts['BtoA']}회")
     for rule in mon.rules.entry_rules:
-        print(f"  {rule.name}: 입장 {rule.counts['in']}명, 나감 {rule.counts['out']}명")
+        print(f"  {rule.name}: {rule.arrows['in']} {rule.counts['in']}명, {rule.arrows['out']} {rule.counts['out']}명")
     _LAST_COUNTS["entry"] = {r.id: dict(r.counts) for r in mon.rules.entry_rules}
     clips = [e["clip"] for e in events if e.get("clip")]
     saved = [c for c in clips if os.path.exists(c)]
@@ -163,7 +164,7 @@ def run_selftest(video=None, keep=False):
     demo.apply_preset(cfg3)
     cfg3["zones"][0].update(light_mode="blink", blink_count=3, blink_window=4)
     cfg3["zones"][1].update(light_mode="steady", hold_sec=0.5)
-    passes.append(("3) 불빛 조건 (1번 점멸 / 2번 점등 0.5초)", cfg3, ["color", "entry"]))
+    passes.append(("3) 불빛 조건 (1번 점멸 / 2번 점등 0.5초)", cfg3, ["color", "entry", "entry"]))
 
     cfg4 = base_cfg("config_rules.json")
     demo.apply_preset(cfg4)
@@ -192,8 +193,13 @@ def run_selftest(video=None, keep=False):
          "points": lane2},
         {"id": 4, "name": "1번통로 →", "mode": "entry", "direction": "right", "min_people": 2, "window_sec": 1.3,
          "points": lane1},
+        {"id": 5, "name": "1번통로 ↔", "mode": "entry", "direction": "right", "bidirectional": True,
+         "min_people": 2, "window_sec": 1.3, "points": lane1},
+        {"id": 6, "name": "2번통로 ↔", "mode": "entry", "direction": "right", "bidirectional": True,
+         "min_people": 2, "window_sec": 1.3, "points": lane2},
     ]
-    passes.append(("5) 연속 입장 박스", cfg5, ["entry"], {1: (3, 0), 2: (0, 3), 3: (3, 0), 4: (2, 0)}))
+    passes.append(("5) 연속 입장 박스 (한 방향·양방향)", cfg5, ["entry", "entry", "entry"],
+                   {1: (3, 0), 2: (0, 3), 3: (3, 0), 4: (2, 2), 5: (2, 2), 6: (3, 0)}))
 
     result = 0
     for title, cfg, expected, *extra in passes:

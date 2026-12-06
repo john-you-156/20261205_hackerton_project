@@ -8,6 +8,8 @@
   16초 : 1번 통로 태그 없이 밀고 통과 → 1번 게이트 경고등 빨간불 → 빨간불 감지
   21초 : 가운데 게이트 본체 위로 넘어감 → 2번 게이트 경고등 빨간불 → 빨간불 감지
   27초 : 2번 통로 정상 통과
+  27.5초: 1번 통로 반대쪽(오른쪽)에서 두 사람이 0.7초 간격으로 ← 방향 통과 → 양방향 박스 '← 연속 입장'
+(통로 박스는 양방향: 방향별로 따로 세고, 같은 방향으로 1.3초 안 2명이면 경보)
 """
 import os
 
@@ -29,6 +31,8 @@ PEOPLE = [
     (16.0, -40, LANES[1], 1000, LANES[1], 220, (40, 140, 200)),
     (21.0, -40, 285, 1000, 285, 220, (150, 50, 150)),
     (27.0, -40, LANES[2], 1000, LANES[2], 220, (70, 70, 180)),
+    (27.5, 1000, LANES[1], -40, LANES[1], 220, (170, 110, 40)),   # ← 방향 두 사람(바짝 붙음)
+    (28.2, 1000, LANES[1], -40, LANES[1], 220, (60, 150, 90)),
 ]
 
 # (게이트 번호, 시작초, 지속초) 경고등이 빨갛게 깜빡이는 구간
@@ -38,7 +42,8 @@ LAMP_R = 7
 GREEN_LAMP = (60, 200, 60)
 RED_LAMP = (40, 40, 230)
 
-EXPECTED = ["color", "color", "entry"]  # 통과선(꼬리물기)을 켜면 "tailgate" 가 하나 더 나옴
+EXPECTED = ["color", "color", "entry", "entry"]  # 통과선(꼬리물기)을 켜면 "tailgate" 가 더 나옴
+VIDEO_NAME = "demo_gate_v2.mp4"  # 장면이 바뀌면 이름을 올려서 예전에 만들어 둔 영상을 다시 쓰지 않게
 
 
 def _n(x, y):
@@ -54,8 +59,9 @@ DEMO_ZONES = [
     for i, (y0, y1) in enumerate(CABINETS)
 ]
 DEMO_ENTRIES = [
-    {"id": 3 + i, "name": f"{i}번 통로 연속입장", "mode": "entry", "direction": "right", "min_people": 2,
-     "window_sec": 1.3, "points": [_n(430, cy - 33), _n(570, cy - 33), _n(570, cy + 33), _n(430, cy + 33)]}
+    {"id": 3 + i, "name": f"{i}번 통로 연속입장", "mode": "entry", "direction": "right", "bidirectional": True,
+     "min_people": 2, "window_sec": 1.3,
+     "points": [_n(430, cy - 33), _n(570, cy - 33), _n(570, cy + 33), _n(430, cy + 33)]}
     for i, cy in LANES.items()
 ]
 DEMO_LINES = [
