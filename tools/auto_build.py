@@ -73,7 +73,8 @@ def targets():
             if os.path.isdir(path):
                 out.append(os.path.join(path, RELEASE_DIR))
     home = os.path.expanduser("~")
-    for name in ("Google Drive", os.path.join("Google Drive", "내 드라이브"), os.path.join("Google Drive", "My Drive")):
+    for name in ("내 드라이브", "My Drive", "Google Drive", os.path.join("Google Drive", "내 드라이브"),
+                 os.path.join("Google Drive", "My Drive")):
         path = os.path.join(home, name)
         if os.path.isdir(path):
             out.append(os.path.join(path, RELEASE_DIR))

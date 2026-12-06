@@ -23,7 +23,7 @@ function Get-SyncFolders {
             if (Test-Path -LiteralPath $p) { $list += (Join-Path $p 'GateGuard_release') }
         }
     }
-    foreach ($name in @('Google Drive', 'Google Drive\내 드라이브', 'Google Drive\My Drive')) {
+    foreach ($name in @('내 드라이브', 'My Drive', 'Google Drive', 'Google Drive\내 드라이브', 'Google Drive\My Drive')) {
         $p = Join-Path $env:USERPROFILE $name
         if (Test-Path -LiteralPath $p) { $list += (Join-Path $p 'GateGuard_release') }
     }

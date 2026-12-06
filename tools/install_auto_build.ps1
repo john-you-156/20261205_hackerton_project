@@ -27,6 +27,10 @@ foreach ($d in Get-PSDrive -PSProvider FileSystem) {
         if ($d.Root -and (Test-Path -LiteralPath (Join-Path $d.Root $n))) { $dest += (Join-Path $d.Root $n) }
     }
 }
+foreach ($n in @('내 드라이브', 'My Drive')) {
+    $p = Join-Path $env:USERPROFILE $n
+    if (Test-Path -LiteralPath $p) { $dest += $p }
+}
 if ($dest.Count -gt 0) {
     Write-Host "빌드한 ZIP 은 여기로 보냅니다: $($dest -join ', ') \GateGuard_release" -ForegroundColor Green
 } else {
