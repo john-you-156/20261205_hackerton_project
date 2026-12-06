@@ -14,6 +14,7 @@
                       반대 방향 박스·0.5초 기준 박스·1번 통로 → (11초 간격) 경보 없음, 방향별 인원 수도 확인
   6) 구간 점멸 학습 : 17.5~20.5초 구간만 보고 1번 경광등을 찾아 박스·점멸 조건·켜짐/정상 학습을 자동으로 만든 뒤
                       영상 전체를 돌려 1번 경광등 경보 1번(2번 경광등은 박스 없음 → 경보 없음)
+  7) 영상 확대      : 게이트 주변만 2배로 확대(ROI 자동 이동)해도 1) 과 같은 경보 4개
 """
 import os
 import queue
@@ -224,6 +225,14 @@ def run_selftest(video=None, keep=False):
     demo.apply_preset(cfg6)
     cfg6["zones"] = [zone]
     passes.append(("6) 구간 점멸 학습 (자동 박스·조건·학습)", cfg6, ["color"]))
+
+    from . import geometry as geo
+    cfg7 = base_cfg("config_crop.json")
+    demo.apply_preset(cfg7)
+    crop = [0.30, 0.15, 0.80, 0.85]
+    cfg7["zones"] = [dict(z, points=geo.crop_remap(z["points"], None, crop)) for z in cfg7["zones"]]
+    cfg7["crop"] = crop
+    passes.append(("7) 영상 확대 (게이트 주변 2배, ROI 자동 이동)", cfg7, sorted(demo.EXPECTED)))
 
     result = 0
     for title, cfg, expected, *extra in passes:

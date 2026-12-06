@@ -5,6 +5,7 @@ import threading
 import time
 
 import cv2
+import numpy as np
 
 from . import geometry as geo
 from .alarm import AlarmPlayer
@@ -49,6 +50,8 @@ class Monitor:
         self.ai_status = "사용 안 함"
         self.armed = False
         self.view_raw = False
+        self.view_base = False  # 영상 확대 구역 고르는 중: 확대 전 화면(보정만 적용)을 보여 줌
+        self._base = (None, None)  # (원본→기준 화면 행렬 또는 None, 기준 화면 크기)
         self.calib_preview = []
         self.rules = None
         self.combiner = RuleCombiner(self.cfg.get("alarm_logic"), self.cfg["detect"]["cooldown_sec"])
@@ -198,7 +201,8 @@ class Monitor:
 
     # ------------------------------------------------------------------ 루프
     def _prepare_geometry(self, raw_w, raw_h):
-        out_width = min(int(self.cfg.get("work_width", 960)), raw_w)
+        work_width = int(self.cfg.get("work_width", 960))
+        out_width = min(work_width, raw_w)
         calib = self.cfg.get("calib")
         self._matrix = None
         if calib and len(calib) == 4:
@@ -207,6 +211,14 @@ class Monitor:
                 self._matrix, self._work_size = matrix, size
         if self._matrix is None:
             self._work_size = geo.scaled_size(raw_w, raw_h, out_width)
+        # 기준 화면(보정만 적용) — 영상 확대 구역은 이 화면 위에서 고른다
+        self._base = (self._matrix, self._work_size)
+        crop = geo.valid_crop(self.cfg.get("crop"))
+        if crop is not None:
+            wb, hb = self._work_size
+            base = self._matrix if self._matrix is not None else np.diag([wb / raw_w, hb / raw_h, 1.0])
+            self._matrix, self._work_size = geo.crop_matrix(base, (wb, hb), crop, work_width,
+                                                            raw_per_base=raw_w / float(wb))
         self._raw_size = (raw_w, raw_h)
         self._calib_dirty = False
         self._rules_dirty = True
@@ -289,6 +301,26 @@ class Monitor:
         draw_status(disp, "화면 보정: CCTV 화면의 네 모서리를 차례로 클릭", False, self.fps)
         self._publish(disp, None)
 
+    def _show_base(self, frame):
+        """영상 확대 구역 고르는 중: 확대 전(보정만 적용한) 화면 + 지금 확대 구역 점선."""
+        matrix, (wb, hb) = self._base
+        if matrix is not None:
+            base = cv2.warpPerspective(frame, matrix, (wb, hb), flags=cv2.INTER_LINEAR)
+        else:
+            base = geo.shrink(frame, (wb, hb))
+        disp = base.copy()
+        crop = geo.valid_crop(self.cfg.get("crop"))
+        if crop is not None:
+            x1, y1, x2, y2 = int(crop[0] * wb), int(crop[1] * hb), int(crop[2] * wb), int(crop[3] * hb)
+            for i in range(x1, x2, 12):
+                cv2.line(disp, (i, y1), (min(i + 6, x2), y1), (77, 216, 255), 2)
+                cv2.line(disp, (i, y2), (min(i + 6, x2), y2), (77, 216, 255), 2)
+            for j in range(y1, y2, 12):
+                cv2.line(disp, (x1, j), (x1, min(j + 6, y2)), (77, 216, 255), 2)
+                cv2.line(disp, (x2, j), (x2, min(j + 6, y2)), (77, 216, 255), 2)
+        draw_status(disp, "영상 확대: 크게 볼 구역을 드래그하세요 (점선 = 지금 확대 구역)", False, self.fps)
+        self._publish(disp, base)
+
     def _make_work(self, frame):
         raw_h, raw_w = frame.shape[:2]
         ww, wh = self._work_size
@@ -304,6 +336,9 @@ class Monitor:
         self._geometry_for(frame)
         if self.view_raw:
             self._show_raw(frame)
+            return
+        if self.view_base:
+            self._show_base(frame)
             return
         work = self._make_work(frame)
         if self._rules_dirty or self.rules is None:
@@ -324,6 +359,9 @@ class Monitor:
 
         if self.view_raw:
             self._show_raw(frame)
+            return
+        if self.view_base:
+            self._show_base(frame)
             return
 
         ww, wh = self._work_size

@@ -27,7 +27,7 @@
 ## 개발·검사 명령 (어느 PC 든 Python 3.9+ 64bit)
 ```
 pip install -r requirements.txt
-python main.py --selftest      # 필수: 합성 개찰구 영상으로 6가지 점검, 끝에 "결과: 통과 ✅"
+python main.py --selftest      # 필수: 합성 개찰구 영상으로 7가지 점검, 끝에 "결과: 통과 ✅"
 python main.py --demo          # 시연 모드(화면)
 python main.py                 # 일반 실행
 ```
@@ -39,7 +39,8 @@ python main.py                 # 일반 실행
 ```
 main.py                     진입점 (--demo, --selftest, --make-demo)
 gateguard/capture.py        영상 입력(USB/HDMI/파일). 파일은 실제 시간에 맞춰 재생(무거우면 색 변환 없이 건너뜀), GPU 디코딩 시도
-gateguard/pipeline.py       감시 루프: 보정→축소→움직임(MOG2)→판정→경보·스냅샷·녹화·전송
+gateguard/pipeline.py       감시 루프: 보정→(영상 확대 구역)→축소→움직임(MOG2)→판정→경보·스냅샷·녹화·전송
+                            원본→작업 화면 행렬 하나(_matrix)에 보정·확대가 합쳐짐. config["crop"]=[x1,y1,x2,y2](보정 화면 비율)
 gateguard/detector.py       판정: ColorRule(경광등 점등/점멸·학습), EntryRule(연속 입장 박스, 양방향), ZoneRule(움직임), LineRule(꺼 둠)
 gateguard/combine.py        경보 조건 AND/OR 규칙
 gateguard/learn.py          경광등 켜짐/정상 학습(색 범위+형태)
@@ -49,7 +50,7 @@ gateguard/notifier.py       텔레그램 전송 큐
 gateguard/updates.py        Victus: 새 버전 ZIP·L540 상태 파일 확인
 gateguard/overlay.py        영상 위 표시(한글)
 gateguard/demo.py           합성 시연 영상(demo_gate_v2.mp4) + ROI 프리셋
-gateguard/selftest.py       화면 없는 점검 6가지
+gateguard/selftest.py       화면 없는 점검 7가지
 gateguard/ui/app.py         메인 화면(돋보기·휠 확대 포함), ui/dialogs.py 설정 창들, ui/playbar.py 파일 재생 막대(오른쪽 끌기 구간 선택),
                             ui/player.py 이벤트 영상 창, ui/entry_preview.py 연속 입장 설정 창의 움직이는 예시
 tools/auto_build.py         L540 상주 자동 빌드·전달·상태 파일
@@ -61,6 +62,7 @@ build.bat / make_zip.bat    L540 빌드
 - **A-B 통과선은 사용자 요청으로 꺼 둠**(`config.features.lines=false`). 꼬리물기는 연속 입장 박스로 한다.
 - 연속 입장 박스: 새 박스 기본 **양방향**. 같은 방향으로 ○초 안 ○명이면 경보, 반대 방향 통과가 끼면 연속 끊김.
 - 판정 시간은 **벽시계** 기준 → 영상 파일은 반드시 실제 속도로 재생돼야 함(capture.py `_loop_file`).
+- 영상 확대 구역을 바꾸면 ROI 좌표를 `geo.crop_remap` 으로 옮긴다(app.apply_crop). 보정을 바꾸면 확대 구역은 해제.
 - 설정(`config.json`), 학습(`learn/`), 녹화(`records/`)는 업데이트해도 보존. 설정 키를 바꾸면 `config.py` 기본값·마이그레이션도.
 - 시연 영상 장면을 바꾸면 `demo.VIDEO_NAME` 버전을 올리고 `demo.EXPECTED`·셀프테스트 기대값을 맞출 것.
 - `config.json` 에는 **텔레그램 봇 토큰**이 있다. 절대 커밋·출력·공유하지 말 것(.gitignore 에 있음).

@@ -32,6 +32,48 @@ def compute_warp(norm_pts, raw_w, raw_h, out_width):
     return matrix, (out_w, out_h)
 
 
+def valid_crop(crop):
+    """영상 확대 구역이 쓸 만한지 (가로·세로 3% 이상)."""
+    try:
+        x1, y1, x2, y2 = [float(v) for v in crop]
+    except (TypeError, ValueError):
+        return None
+    x1, x2 = sorted((min(1.0, max(0.0, x1)), min(1.0, max(0.0, x2))))
+    y1, y2 = sorted((min(1.0, max(0.0, y1)), min(1.0, max(0.0, y2))))
+    if x2 - x1 < 0.03 or y2 - y1 < 0.03:
+        return None
+    return [x1, y1, x2, y2]
+
+
+def crop_remap(points, old_crop, new_crop):
+    """영상 확대 구역을 바꿀 때 ROI 점(작업 화면 비율 좌표)을 새 화면에 맞게 옮긴다."""
+    ox1, oy1, ox2, oy2 = valid_crop(old_crop) or [0.0, 0.0, 1.0, 1.0]
+    nx1, ny1, nx2, ny2 = valid_crop(new_crop) or [0.0, 0.0, 1.0, 1.0]
+    out = []
+    for x, y in points:
+        bx, by = ox1 + x * (ox2 - ox1), oy1 + y * (oy2 - oy1)  # 기준(보정) 화면 좌표
+        out.append([round((bx - nx1) / (nx2 - nx1), 4), round((by - ny1) / (ny2 - ny1), 4)])
+    return out
+
+
+def crop_matrix(base_matrix, base_size, crop, out_width, max_up=4.0, raw_per_base=1.0):
+    """기준 화면(base_matrix: 원본→기준, base_size) 의 crop 구역을 out_width 폭으로 키우는 원본→작업 행렬.
+
+    반환: (행렬 3x3, (작업 폭, 작업 높이)). 원본에서 한 번에 변환하므로 화질 손해 없음.
+    max_up: 원본 픽셀 대비 최대 확대 배율(그 이상 키워도 정보가 없고 느려지기만 함).
+    """
+    wb, hb = base_size
+    x1, y1, x2, y2 = crop
+    cx1, cy1, cw, ch = x1 * wb, y1 * hb, (x2 - x1) * wb, (y2 - y1) * hb
+    out_w = int(min(out_width, max(64, cw * raw_per_base * max_up)))
+    out_w -= out_w % 2
+    out_h = max(2, int(round(out_w * ch / cw)))
+    out_h -= out_h % 2
+    a = np.array([[out_w / cw, 0, -cx1 * out_w / cw], [0, out_h / ch, -cy1 * out_h / ch], [0, 0, 1]], np.float64)
+    base = np.eye(3) if base_matrix is None else np.asarray(base_matrix, np.float64)
+    return a @ base, (out_w, out_h)
+
+
 def halve(frame, n):
     """정수배(1/2) 축소를 n 번 — OpenCV 빠른 경로라 고해상도에서 바로 줄이는 것보다 2배쯤 빠르다."""
     for _ in range(n):

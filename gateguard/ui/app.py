@@ -32,10 +32,10 @@ DARK = "#1f2430"
 BTN = {"bg": "#2f3646", "fg": "white", "activebackground": "#465066", "activeforeground": "white",
        "relief": "flat", "bd": 0, "padx": 10, "pady": 6, "cursor": "hand2"}
 
-TWO_POINT = ("line", "rect", "learn", "pick", "entry")
+TWO_POINT = ("line", "rect", "learn", "pick", "entry", "crop")
 
 ZOOM_HINT = "   |   🔍 휠: 확대·축소, 오른쪽 버튼 끌기: 이동, 0 키: 원래 크기"
-LOUPE_MODES = ("learn", "pick", "rect", "calib", "entry")  # 커서 옆 돋보기 창을 띄우는 설정
+LOUPE_MODES = ("learn", "pick", "rect", "calib", "entry", "crop")  # 커서 옆 돋보기 창을 띄우는 설정
 LOUPE_PX = 180   # 돋보기 창 크기(화면 픽셀)
 LOUPE_MAG = 6    # 돋보기 배율(영상 1픽셀 → 6픽셀)
 LOUPE_HIDE_SCALE = 4.0  # 화면이 이미 이만큼 확대돼 있으면 돋보기 창은 숨김
@@ -51,6 +51,7 @@ HINTS = {
              "다 그리면 지나가는 방향(양방향/한 방향)을 고릅니다 (Esc 취소)",
     "line": "통과선: 통로를 가로질러 드래그(또는 두 점 클릭). A쪽→B쪽이 통과 방향 기준이 됩니다 (Esc 취소)",
     "calib": "화면 보정: CCTV 화면(또는 분할화면 한 칸)의 네 모서리를 클릭 (Esc 취소)",
+    "crop": "영상 확대: 크게 볼 구역(예: 게이트 주변)을 드래그하세요. 그 구역만 키워서 감시·녹화합니다 (Esc 취소)",
 }
 HINTS = {k: v + ZOOM_HINT for k, v in HINTS.items()}
 
@@ -161,6 +162,7 @@ class GateGuardApp:
         calib_menu.add_command(label="보정 해제", command=self.clear_calib)
         self.calib_btn.configure(menu=calib_menu)
         self.calib_btn.pack(side="left", padx=3, pady=6)
+        self.btn_crop = button("⤢ 영상 확대", self.start_crop, fg="#ffd84d")
         self.btn_rect = button("■ 빨간불 ROI 박스", lambda: self.toggle_mode("rect"), fg="#ff8a8a")
         self.btn_learn = button("◎ 켜짐 학습", lambda: self.toggle_mode("learn"), fg="#9fe0ff")
         button("○ 정상 상태 학습", lambda: self.learn_off(None), fg="#9fe0ff")
@@ -387,9 +389,10 @@ class GateGuardApp:
     def _refresh_mode_buttons(self):
         """지금 어떤 설정을 하는 중인지 해당 버튼을 노랗게 표시."""
         active = {"bg": "#f5c518", "fg": "black", "activebackground": "#ffd84d", "activeforeground": "black"}
-        normal_fg = {"rect": "#ff8a8a", "learn": "#9fe0ff", "calib": "white", "entry": "#ffb86b"}
+        normal_fg = {"rect": "#ff8a8a", "learn": "#9fe0ff", "calib": "white", "entry": "#ffb86b", "crop": "#ffd84d"}
         buttons = {"rect": getattr(self, "btn_rect", None), "learn": getattr(self, "btn_learn", None),
-                   "calib": getattr(self, "calib_btn", None), "entry": getattr(self, "btn_entry", None)}
+                   "calib": getattr(self, "calib_btn", None), "entry": getattr(self, "btn_entry", None),
+                   "crop": getattr(self, "btn_crop", None)}
         for mode, btn in buttons.items():
             if btn is None:
                 continue
@@ -407,6 +410,9 @@ class GateGuardApp:
         if self.mode == "calib":
             self.monitor.view_raw = False
             self.monitor.calib_preview = []
+        if self.mode == "crop":
+            self.monitor.view_base = False
+            self.monitor.request_redraw()
         self.mode = "view"
         self.draft = []
         self.press_xy = None
@@ -441,8 +447,93 @@ class GateGuardApp:
         self.monitor.view_raw = True
         self.last_disp = -1
 
+    # ------------------------------------------------------------------ 영상 확대(구역만 키워서 감시)
+    def start_crop(self):
+        if self.mode == "crop":
+            self.cancel_draw()
+            return
+        if self.frozen:
+            self.toggle_freeze()
+        if self.monitor.get_display()[0] is None:
+            messagebox.showinfo("영상 확대", "영상이 들어온 뒤에 할 수 있습니다.", parent=self.root)
+            return
+        if geo.valid_crop(self.config.data.get("crop")):
+            ans = messagebox.askyesnocancel(
+                "영상 확대", "지금 영상을 확대해서 보고 있습니다.\n\n"
+                "[예] 확대 구역 다시 정하기\n[아니오] 확대 해제 (원래 전체 화면으로)\n[취소] 그대로 두기",
+                parent=self.root)
+            if ans is None:
+                return
+            if ans is False:
+                self.apply_crop(None)
+                return
+        self.zoom, self.zoom_c = 1.0, (0.5, 0.5)
+        self.set_mode("crop")
+        self.monitor.view_base = True
+        self.monitor.request_redraw()
+        self.last_disp = -1
+
+    def _finish_crop(self, p2):
+        p1 = self.draft[0]
+        x1, y1, x2, y2 = self._norm_rect(p1, p2)
+        crop = geo.valid_crop([x1, y1, x2, y2])
+        if crop is None:
+            return  # 너무 작음(클릭 실수) — 다시 드래그
+        raw = self.monitor.raw_size()
+        times = 1.0 / max(crop[2] - crop[0], crop[3] - crop[1])
+        n = len(self.config["zones"]) + (len(self.config["lines"]) if self.lines_on else 0)
+        msg = (f"이 구역을 약 {times:.1f}배로 키워서 감시합니다.\n"
+               "(화면 표시·감지·녹화·스냅샷 모두 확대된 화면 기준)\n\n")
+        if n:
+            msg += (f"이미 그린 박스 {n}개는 새 화면에 맞게 옮깁니다.\n"
+                    "빨간불 박스는 새 화면에서 켜짐 학습을 한 번 더 하는 것이 좋습니다.\n\n")
+        if raw:
+            msg += f"(원본 {raw[0]}×{raw[1]} 중 가로 {int((crop[2] - crop[0]) * raw[0])}픽셀 구역)\n\n"
+        msg += "적용할까요?"
+        if not messagebox.askyesno("영상 확대", msg, parent=self.root):
+            return
+        self.apply_crop(crop)
+
+    def apply_crop(self, crop):
+        """확대 구역 적용(None = 해제). 기존 ROI 는 새 화면 좌표로 옮김."""
+        old = geo.valid_crop(self.config.data.get("crop"))
+        crop = geo.valid_crop(crop) if crop is not None else None
+        outside = 0
+        zones = []
+        for z in self.config["zones"]:
+            z = dict(z)
+            z["points"] = geo.crop_remap(z["points"], old, crop)
+            if all(not (0 <= x <= 1 and 0 <= y <= 1) for x, y in z["points"]):
+                outside += 1
+            zones.append(z)
+        lines = []
+        for ln in self.config["lines"]:
+            ln = dict(ln)
+            for key in ("p1", "p2"):
+                if key in ln:
+                    ln[key] = geo.crop_remap([ln[key]], old, crop)[0]
+            lines.append(ln)
+        self.config["zones"] = zones
+        self.config["lines"] = lines
+        self.config["crop"] = crop
+        self.config.save()
+        self.monitor.view_base = False
+        self.monitor.calib_changed()
+        self.monitor.rois_changed()
+        if self.mode == "crop":
+            self.cancel_draw()
+        self.zoom, self.zoom_c = 1.0, (0.5, 0.5)
+        if crop:
+            self.log(f"영상 확대 적용: 약 {1.0 / max(crop[2] - crop[0], crop[3] - crop[1]):.1f}배 "
+                     "(⤢ 영상 확대 버튼으로 다시 정하거나 해제)")
+        else:
+            self.log("영상 확대 해제: 전체 화면으로")
+        if outside:
+            self.log(f"확대 구역 밖으로 나간 박스 {outside}개 — 화면에 안 보입니다. 지우거나 확대 구역을 넓히세요.")
+
     def clear_calib(self):
         self.config["calib"] = None
+        self.config["crop"] = None
         self.config.save()
         self.monitor.calib_changed()
         self.log("화면 보정 해제")
@@ -533,7 +624,7 @@ class GateGuardApp:
             if abs(p2[0] - p1[0]) * w * s < 4 or abs(p2[1] - p1[1]) * h * s < 4:
                 return
         {"rect": self._finish_rect, "learn": self._finish_learn, "pick": self._finish_pick,
-         "entry": self._finish_entry}.get(self.mode, self._finish_line)(p2)
+         "entry": self._finish_entry, "crop": self._finish_crop}.get(self.mode, self._finish_line)(p2)
 
     def _finish_rect(self, p2):
         p1 = self.draft[0]
@@ -944,6 +1035,7 @@ class GateGuardApp:
     def _finish_calib(self):
         pts = geo.order_quad(self.draft).tolist()
         self.config["calib"] = [[round(x, 4), round(y, 4)] for x, y in pts]
+        self.config["crop"] = None  # 보정 화면이 바뀌면 확대 구역도 다시
         self.config.save()
         self.monitor.view_raw = False
         self.monitor.calib_preview = []
@@ -963,8 +1055,8 @@ class GateGuardApp:
             return
         pts = [self._to_canvas(p) for p in self.draft]
         color = {"rect": "#ff4d4d", "line": "#ffd84d", "calib": "#33dd66", "learn": "#5ad1ff",
-                 "pick": "#ffffff", "entry": "#ff9b3d"}.get(self.mode, "white")
-        if self.mode in ("rect", "learn", "pick", "entry"):
+                 "pick": "#ffffff", "entry": "#ff9b3d", "crop": "#ffd84d"}.get(self.mode, "white")
+        if self.mode in ("rect", "learn", "pick", "entry", "crop"):
             if self.mouse:
                 (x1, y1), (x2, y2) = pts[0], self.mouse
                 c.create_rectangle(x1, y1, x2, y2, outline=color, width=2, dash=(6, 3), tags="draft")
@@ -1398,12 +1490,19 @@ class GateGuardApp:
                       font=("", 9, "bold"), tags="loupe")
         c.tag_raise("loupe")
 
+    def _crop_status(self):
+        crop = geo.valid_crop(self.config.data.get("crop"))
+        if not crop:
+            return "영상 확대: 없음 (⤢ 버튼으로 게이트 주변만 크게)"
+        return f"영상 확대: 약 {1.0 / max(crop[2] - crop[0], crop[3] - crop[1]):.1f}배 (⤢ 버튼으로 변경·해제)"
+
     def _update_status(self):
         m = self.monitor
         src = m.source
         n = self.config["notify"]
         lines = [
             f"소스: {src.describe() if src else '없음'}",
+            self._crop_status(),
             f"입력: {src.status if src else '-'}  ({src.fps:.0f}fps)" if src else "입력: -",
             f"처리: {m.fps:.1f} fps   화면보정: {'적용' if self.config['calib'] else '없음'}",
             f"감시: {'● 감시 중' if m.armed else '○ 대기'}",
