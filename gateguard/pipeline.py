@@ -69,6 +69,8 @@ class Monitor:
         self._lock = threading.Lock()
         self._running = False
         self._thread = None
+        self._redraw_req = False  # ROI·보정이 바뀌면 새 프레임이 없어도(일시정지 등) 화면을 다시 그림
+        self.roi_version = 0      # 화면 정지 중인 UI 가 ROI 변경을 알아채는 용도
         self._init_ai()
 
     # ------------------------------------------------------------------ 제어
@@ -135,14 +137,22 @@ class Monitor:
             self._warm_start = self.clock()
         self._init_ai()
         self._rules_dirty = True
+        self.request_redraw()
 
     def rois_changed(self):
         self.cfg = self.config.snapshot()
         self._rules_dirty = True
+        self.request_redraw()
 
     def calib_changed(self):
         self.cfg = self.config.snapshot()
         self._calib_dirty = True
+        self.request_redraw()
+
+    def request_redraw(self):
+        """영상이 멈춰 있어도(일시정지·재생 끝·신호 없음) 마지막 장면에 ROI 를 새로 그리게 한다."""
+        self.roi_version += 1
+        self._redraw_req = True
 
     def ack_alarm(self):
         if self.alarm:
@@ -216,10 +226,13 @@ class Monitor:
         self.combiner = RuleCombiner(self.cfg.get("alarm_logic"), self.cfg["detect"]["cooldown_sec"])
         self._rules_dirty = False
 
+    REDRAW_IDLE_SEC = 0.25  # 새 프레임이 없을 때 화면(ROI·시각·경보 테두리)을 다시 그리는 간격
+
     def _loop(self):
         last_id = -1
         frames = 0
         t_fps = time.time()
+        t_draw = time.time()
         while self._running:
             src = self.source
             if src is None:
@@ -228,9 +241,17 @@ class Monitor:
             frame, fid, _ft = src.read_latest()
             if frame is None or fid == last_id:
                 self._check_signal(src)
+                now = time.time()
+                if frame is not None and (self._redraw_req or now - t_draw >= self.REDRAW_IDLE_SEC):
+                    t_draw = now
+                    try:
+                        self._redraw(frame)
+                    except Exception as exc:  # noqa: BLE001 - 다시 그리기 실패로 감시가 멈추지 않게
+                        self._log(f"화면 갱신 오류: {exc}")
                 time.sleep(0.005)
                 continue
             last_id = fid
+            t_draw = time.time()
             try:
                 self._process(frame)
             except Exception as exc:  # noqa: BLE001 - 한 프레임 오류로 감시가 멈추지 않게
@@ -246,34 +267,67 @@ class Monitor:
     def _check_signal(self, src):
         if not self.armed or self._signal_alerted:
             return
+        if getattr(src, "is_file", False) and (src.paused or src.ended):
+            return  # 영상 파일을 일부러 멈춘 것은 신호 끊김이 아님
         lost = time.time() - (src.last_ok or self._warm_start)
         if lost >= float(self.cfg["detect"].get("signal_lost_sec", 10)):
             self._signal_alerted = True
             ev = {"type": "signal", "name": src.describe(), "detail": f"{lost:.0f}초 동안 영상 없음 ({src.status})"}
             self._emit(ev, None, time.time())
 
-    def _process(self, frame):
-        t = self.clock()
+    def _geometry_for(self, frame):
         raw_h, raw_w = frame.shape[:2]
-        self._signal_alerted = False
         if self._calib_dirty or self._raw_size != (raw_w, raw_h):
             self._prepare_geometry(raw_w, raw_h)
 
+    def _show_raw(self, frame):
+        """화면 보정 중: 보정 전 원본 화면 + 찍은 점."""
+        raw_h, raw_w = frame.shape[:2]
+        out_w, out_h = geo.scaled_size(raw_w, raw_h, min(raw_w, int(self.cfg.get("work_width", 960))))
+        disp = geo.shrink(frame, (out_w, out_h))
+        draw_calibration(disp, self.calib_preview)
+        draw_status(disp, "화면 보정: CCTV 화면의 네 모서리를 차례로 클릭", False, self.fps)
+        self._publish(disp, None)
+
+    def _make_work(self, frame):
+        raw_h, raw_w = frame.shape[:2]
+        ww, wh = self._work_size
+        if self._matrix is not None:
+            return cv2.warpPerspective(frame, self._matrix, (ww, wh), flags=cv2.INTER_LINEAR)
+        if (raw_w, raw_h) != (ww, wh):
+            return geo.shrink(frame, (ww, wh))  # 고해상도면 1/2 씩 먼저 줄여 빠르게
+        return frame.copy()
+
+    def _redraw(self, frame):
+        """같은 장면을 다시 그리기만 한다(판정·녹화 없음). 일시정지 중 ROI 를 지우거나 그렸을 때 바로 보이게."""
+        self._redraw_req = False
+        self._geometry_for(frame)
         if self.view_raw:
-            out_w, out_h = geo.scaled_size(raw_w, raw_h, min(raw_w, int(self.cfg.get("work_width", 960))))
-            disp = geo.shrink(frame, (out_w, out_h))
-            draw_calibration(disp, self.calib_preview)
-            draw_status(disp, "화면 보정: CCTV 화면의 네 모서리를 차례로 클릭", False, self.fps)
-            self._publish(disp, None)
+            self._show_raw(frame)
+            return
+        work = self._make_work(frame)
+        if self._rules_dirty or self.rules is None:
+            self._build_rules()
+        t = self.clock()
+        warm = t - self._warm_start >= float(self.cfg["detect"].get("warmup_sec", 3))
+        disp = work.copy()
+        draw_rois(disp, self.cfg["zones"], self._lines(), self.rules, t, self.cfg.get("color"))
+        draw_status(disp, self.cfg["notify"].get("station_name", ""), self.armed, self.fps,
+                    "" if warm else "배경 학습 중…", alarm=self.alarm_active, now=t)
+        self._publish(disp, work)
+
+    def _process(self, frame):
+        t = self.clock()
+        self._redraw_req = False
+        self._signal_alerted = False
+        self._geometry_for(frame)
+
+        if self.view_raw:
+            self._show_raw(frame)
             return
 
         ww, wh = self._work_size
-        if self._matrix is not None:
-            work = cv2.warpPerspective(frame, self._matrix, (ww, wh), flags=cv2.INTER_LINEAR)
-        elif (raw_w, raw_h) != (ww, wh):
-            work = geo.shrink(frame, (ww, wh))  # 고해상도면 1/2 씩 먼저 줄여 빠르게
-        else:
-            work = frame.copy()
+        work = self._make_work(frame)
 
         small = cv2.resize(work, (ww // 2, wh // 2), interpolation=cv2.INTER_AREA)
         gray = cv2.GaussianBlur(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), (5, 5), 0)

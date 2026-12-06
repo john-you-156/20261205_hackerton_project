@@ -19,6 +19,7 @@ from .. import learn, updates
 from ..colorutil import DEFAULT_RED_HSV, hsv_to_hex
 from ..config import Config
 from ..paths import base_dir, data_dir
+from ..overlay import draw_rois
 from ..pipeline import Monitor
 from ..combine import prune_members
 from ..detector import entry_arrow, guess_entry_dir
@@ -96,6 +97,7 @@ class GateGuardApp:
         self._upd_notice = None
         self.frozen = False
         self.frozen_clean = None
+        self._frozen_roi_ver = 0
         self.shown_clean = None  # 지금 화면에 보이는 장면(ROI 그리기 전)
         self.learn_target = None  # None = 드래그 위치의 박스(없으면 새로 만듦), 숫자 = 그 박스
 
@@ -580,6 +582,7 @@ class GateGuardApp:
         self.frozen = not self.frozen
         if self.frozen:
             self.frozen_clean = self.shown_clean if self.shown_clean is not None else self.monitor.get_clean()
+            self._frozen_roi_ver = self.monitor.roi_version  # 이후 ROI 가 바뀌면 멈춘 장면에 다시 그림
             self.btn_freeze.configure(text="▶ 화면 재생", bg="#8a5a00")
             self.log("화면 정지 (감시는 계속됩니다)", to_file=False)
         else:
@@ -1017,12 +1020,31 @@ class GateGuardApp:
 
     def _update_video(self):
         if self.frozen:
+            self._update_frozen()
             return
         frame, clean, did = self.monitor.get_frame_pair()
         if frame is None or did == self.last_disp:
             return
         self.last_disp = did
         self.shown_clean = clean
+        self._show_frame(frame)
+
+    def _update_frozen(self):
+        """화면 정지 중 ROI 를 그리거나 지우면 멈춘 장면 위에 바로 다시 그린다 (감시는 계속 진행 중)."""
+        ver = self.monitor.roi_version
+        if self.frozen_clean is None or ver == self._frozen_roi_ver:
+            return
+        self._frozen_roi_ver = ver
+        disp = self.frozen_clean.copy()
+        lines = self.config["lines"] if self.lines_on else []
+        try:
+            draw_rois(disp, self.config["zones"], lines, self.monitor.rules, time.time(), self.config["color"])
+        except Exception:  # noqa: BLE001 - 규칙을 새로 만드는 중이면 상태 없이 그림
+            disp = self.frozen_clean.copy()
+            draw_rois(disp, self.config["zones"], lines, None, time.time(), self.config["color"])
+        self._show_frame(disp)
+
+    def _show_frame(self, frame):
         cw = max(1, self.canvas.winfo_width())
         ch = max(1, self.canvas.winfo_height())
         h, w = frame.shape[:2]
