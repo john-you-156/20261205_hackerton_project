@@ -1,6 +1,6 @@
 # HANDOFF — 이어받는 에이전트용 현재 상태
 
-마지막 갱신: **2026-12-06 16:45 (KST)** · 작성: Claude (Claude Code 세션) · 브랜치 `feature/gateguard-app`
+마지막 갱신: **2026-12-06 16:35 (KST)** · 작성: Claude (Claude Code 세션) · 브랜치 `feature/gateguard-app`
 규칙·코드 지도는 `AGENTS.md`, 사용법 전체는 `README.md`.
 
 ## 1. 지금 상태 한눈에
@@ -13,7 +13,8 @@
 ## 2. 최근 작업 (새 것이 위)
 | 커밋 | 내용 |
 |---|---|
-| (이 커밋) | L540 자동 빌드: 문서(.md)만 바뀐 커밋은 빌드 생략(인계 문서 갱신이 배포를 일으키지 않게) |
+| (이 커밋) | HANDOFF.md 에 새 에이전트 시작 프롬프트(8번) 추가 — 문서만 변경 |
+| c0f0f33 | L540 자동 빌드: 문서(.md)만 바뀐 커밋은 빌드 생략(인계 문서 갱신이 배포를 일으키지 않게) |
 | c90e7ac | 무거운 영상 파일이 슬로 모션으로 재생되던 문제 해결 + AGENTS.md/HANDOFF.md 추가 |
 | 93e8903 | 업데이트 전달 빠르게: L540 20초 상주 감시, 빌드 시작 즉시 `GateGuard_status.json` 으로 Victus 에 "새 버전 준비 중" 안내, Victus 30초 확인 |
 | 95a7fde | 연속 입장 박스 양방향 모드(같은 방향 연속만 경보, 맞은편에서 오는 사람은 정상) |
@@ -59,3 +60,31 @@
 2. `AGENTS.md` → 이 문서 → 필요한 곳만 `README.md`.
 3. `pip install -r requirements.txt` 후 `python main.py --selftest` 로 출발 상태 확인(통과해야 정상).
 4. 사용자의 새 요청을 처리 → 셀프테스트 → 이 문서 갱신 → 커밋·푸시(자동 배포됨).
+
+## 8. 새 에이전트 시작 프롬프트 (사용자가 Antigravity 에 그대로 붙여 넣는 글)
+```
+너는 이제부터 GateGuard 프로젝트를 이어받아 개발한다. 지금까지는 Claude(Claude Code)가 작업했다.
+
+[프로젝트]
+- 지하철 개찰구 CCTV 화면을 보고 게이트 경광등 빨간불, 같은 방향 연속 통과(꼬리물기)를 감지하면
+  경보음·스냅샷·사건 전후 녹화·텔레그램 전송을 하는 Windows 앱 (Python 3.11, Tkinter, OpenCV, PyInstaller)
+- 저장소: https://github.com/john-you-156/20261205_hackerton_project
+- 작업 브랜치: feature/gateguard-app (main 아님)
+
+[처음 할 일]
+1. 저장소가 없으면 C:\dev\GateGuard_src 에 클론하고 feature/gateguard-app 으로 바꿔. 이미 있으면 git pull.
+   C:\GateGuard\GateGuard 는 내가 실제로 쓰는 앱 폴더니까 절대 건드리지 마.
+   git 이 없거나 깃허브 로그인이 필요하면 나에게 순서대로 알려 줘.
+2. AGENTS.md → HANDOFF.md → (필요한 부분만) README.md 순서로 읽어.
+3. 가상환경을 만들어 pip install -r requirements.txt 하고 python main.py --selftest 를 돌려서
+   마지막에 "결과: 통과 ✅" 가 나오는지 확인해.
+4. 지금 상태를 3~5줄로 요약하고, HANDOFF.md 의 "사용자가 할 일"·"다음 할 일 후보" 중 무엇부터 할지 나에게 물어봐.
+
+[작업 규칙]
+- 나는 개발자가 아니야. 한국어로 짧고 쉽게, 내가 할 일은 클릭 순서대로 알려 줘.
+- 푸시하면 L540 이 자동으로 빌드해서 Victus 로 배포돼. 그러니 푸시 전에 반드시 셀프테스트 통과를 확인해.
+- 푸시할 때마다 HANDOFF.md 를 갱신해(바꾼 것, 최신 커밋, 확인 못 한 것, 다음 할 일). 언제든 다른 AI 가 이어받을 수 있게.
+- AGENTS.md 의 "지켜야 할 설계"는 내가 따로 말하기 전에는 바꾸지 마.
+- config.json(텔레그램 토큰이 들어 있음), records, learn 폴더, CCTV 영상·사진은 절대 커밋하거나 화면에 출력하지 마.
+- 브랜치 병합, 파일 대량 삭제, 설정 구조 변경처럼 되돌리기 어려운 일은 하기 전에 먼저 나에게 물어봐.
+```
