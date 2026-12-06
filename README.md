@@ -116,22 +116,26 @@
 [Victus] 압축 풀기 → GateGuard.exe 실행 (Python 설치 불필요)
 ```
 
-### ✅ 업데이트는 2단계면 끝 (처음 설치 후)
+### ✅ 자동 업데이트 (설정 후에는 Victus 에서 [예] 한 번)
+```
+코드 수정(GitHub) ─▶ L540 이 10분마다 확인해 자동 빌드 ─▶ 구글 드라이브 GateGuard_release 로 자동 업로드
+                                                        ─▶ Victus GateGuard 가 3분마다 확인 → "새 버전, 업데이트할까요?" → [예]
+```
+**처음 한 번만 설정**
+1. **두 PC 모두** *데스크톱용 Google Drive* 설치 → **같은 구글 계정**으로 로그인 (탐색기에 `내 드라이브` 가 생김). OneDrive 도 됩니다.
+2. **L540**: `C:\GateGuard\install_auto_build.bat` 더블클릭 → "설치 완료" 확인 (작업 스케줄러에 등록, 창 안 뜸)
+   - L540 은 켜져 있고 로그인돼 있어야 합니다. 끄려면 `uninstall_auto_build.bat`. 동작 기록은 `C:\GateGuard\auto_build.log`
+3. **Victus**: 할 일 없음. GateGuard 가 새 버전을 발견하면 물어봅니다.
+   - 감시 중이면 방해하지 않고 위쪽 버튼이 **⟳ 새 버전 업데이트**(주황)로 바뀝니다.
+
+**수동으로 할 때 (구글 드라이브 없이)**
 | 어디서 | 할 일 |
 |---|---|
-| **L540** | `C:\GateGuard\update_build.bat` **더블클릭** → 최신 코드 받기 → 빌드 → `GateGuard.zip` 을 Victus 쪽으로 보냄 |
-| **Victus** | GateGuard 화면의 **⟳ 업데이트** 버튼 → 앱이 꺼졌다가 새 버전으로 다시 켜짐 |
+| L540 | `update_build.bat` 더블클릭 → 끝나면 열리는 `GateGuard.zip` 을 카톡 **나와의 채팅**으로 전송 |
+| Victus | 카톡에서 **받기** → GateGuard 가 다운로드된 ZIP 을 알아서 찾아 "업데이트할까요?" (또는 **⟳ 업데이트** 버튼) |
 
-**ZIP 을 Victus 로 보내는 방법 (USB 필요 없음)**
-| 방법 | 설정 | 흐름 |
-|---|---|---|
-| **구글 드라이브 / OneDrive** (추천) | 두 PC 에 같은 계정으로 *Google Drive for desktop* 또는 *OneDrive* 로그인 (한 번만) | L540 빌드가 끝나면 자동으로 `내 드라이브\GateGuard_release` 에 올림 → 1~2분 동기화 → Victus **⟳ 업데이트** |
-| **카카오톡 / 메일** | 없음 | 빌드가 끝나면 열리는 탐색기의 `GateGuard.zip` 을 카톡 **나와의 채팅**으로 보냄 → Victus 에서 **받기** → **⟳ 업데이트** |
-| USB | 없음 | USB 꽂고 빌드하면 자동 복사 → Victus 에 꽂고 **⟳ 업데이트** |
-
-- Victus 업데이트는 클라우드 폴더, 다운로드, 바탕화면, `문서\카카오톡 받은 파일`, USB, 앱 폴더에서 **가장 최근 `GateGuard.zip`** 을 알아서 찾습니다.
-- `config.json`(ROI·설정·학습값), `learn`, `records`, `logs` 는 **건드리지 않습니다.**
-- 창 제목에 `[빌드 날짜 시각 커밋]` 이 보여 어떤 버전인지 바로 알 수 있습니다.
+- 업데이트는 `config.json`(ROI·설정·학습값), `learn`, `records`, `logs` 를 **건드리지 않습니다.**
+- 창 제목의 `[빌드 날짜 시각 커밋]` 으로 버전을 확인하세요.
 - 다른 공유 폴더를 쓰려면 L540 저장소 폴더에 `release_target.txt`, Victus 앱 폴더에 `update_source.txt` 를 만들고 폴더 경로를 한 줄 적으세요.
 
 > 이 방식이 들어간 버전을 **처음 한 번만** 아래 절차(빌드 → ZIP 풀어서 덮어쓰기)로 설치하면, 그다음부터는 위 2단계만 하면 됩니다.
@@ -329,6 +333,8 @@ gateguard/
   ui/app.py, ui/dialogs.py Tkinter 화면 (소스 선택, ROI 그리기, 설정)
 build.bat                  L540 빌드 (가상환경 → 설치 → 셀프테스트 → EXE → ZIP)
 update_build.bat           L540 원클릭: git pull → build.bat → 클라우드 폴더·USB 로 ZIP 전달
+install_auto_build.bat     L540 자동 빌드 등록 (10분마다 새 코드 확인, tools/auto_build.py)
+gateguard/updates.py       Victus 새 버전 자동 감지 (ZIP 안 VERSION.txt 비교)
 tools/update.ps1           Victus 원클릭 업데이트 (앱 폴더의 update.bat / ⟳ 업데이트 버튼이 실행)
 ```
 

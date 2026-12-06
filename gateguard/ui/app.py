@@ -15,7 +15,7 @@ from PIL import Image, ImageTk
 from .. import APP_TITLE, __version__, demo
 from .. import geometry as geo
 from ..capture import MODE_LABELS
-from .. import learn
+from .. import learn, updates
 from ..colorutil import DEFAULT_RED_HSV, hsv_to_hex
 from ..config import Config
 from ..paths import base_dir, data_dir
@@ -82,6 +82,10 @@ class GateGuardApp:
         self.blink = False
         self.connecting = False
         self._status_t = 0.0
+        self._upd_cache = {}
+        self._upd_info = None
+        self._upd_asked = None
+        self._upd_checking = False
         self.frozen = False
         self.frozen_clean = None
         self.shown_clean = None  # 지금 화면에 보이는 장면(ROI 그리기 전)
@@ -99,6 +103,7 @@ class GateGuardApp:
         self.monitor.start()
         root.after(30, self._tick)
         root.after(400, self._blink)
+        root.after(6000, self._check_update)
         if start_demo:
             root.after(300, self.setup_demo)
         elif self.config["source"].get("mode") == "file" and self.config["source"].get("file"):
@@ -137,7 +142,7 @@ class GateGuardApp:
         button("시험 경보", self.test_alarm)
         button("설정", self.open_settings)
         button("녹화 폴더", lambda: open_path(self.monitor.records_root()))
-        button("⟳ 업데이트", self.run_update, fg="#9fe0ff")
+        self.btn_update = button("⟳ 업데이트", self.run_update, fg="#9fe0ff")
 
         main = tk.Frame(self.root, bg=DARK)
         main.pack(side="top", fill="both", expand=True)
@@ -946,14 +951,52 @@ class GateGuardApp:
         t.see("end")
         t.configure(state="disabled")
 
-    def run_update(self):
+    # ------------------------------------------------------------------ 새 버전 자동 확인
+    def _check_update(self):
+        """3분마다 새 버전 ZIP 이 있는지 조용히 확인 (파일 탐색은 별도 스레드)."""
+        if not self._upd_checking:
+            self._upd_checking = True
+
+            def work():
+                try:
+                    info = updates.find_update(self._upd_cache)
+                except Exception:  # noqa: BLE001 - 확인 실패는 무시하고 다음에 다시
+                    info = None
+                self.root.after(0, lambda: self._on_update_check(info))
+
+            threading.Thread(target=work, name="update-check", daemon=True).start()
+        self.root.after(180000, self._check_update)
+
+    def _on_update_check(self, info):
+        self._upd_checking = False
+        self._upd_info = info
+        if info is None:
+            self.btn_update.configure(text="⟳ 업데이트", bg=BTN["bg"])
+            return
+        self.btn_update.configure(text="⟳ 새 버전 업데이트", bg="#b35c00")
+        if self._upd_asked == info["version"]:
+            return
+        self.log(f"새 버전 도착: {info['version']} ({info['path']})")
+        busy = self.monitor.armed or self.mode != "view" or self.frozen or self.root.grab_current() is not None
+        if busy:
+            self.log("감시 중이라 업데이트는 나중에: 위쪽 '⟳ 새 버전 업데이트' 버튼을 누르세요.", to_file=False)
+            self._upd_asked = info["version"]
+            return
+        self._upd_asked = info["version"]
+        if messagebox.askyesno(
+                "새 버전", f"새 버전이 도착했습니다.\n\n지금: {updates.current_version()}\n새 버전: {info['version']}\n\n"
+                "지금 업데이트할까요? (프로그램이 잠시 꺼졌다 자동으로 다시 켜집니다.\n"
+                "ROI·설정·학습·녹화는 그대로 유지)", parent=self.root):
+            self.run_update(confirm=False)
+
+    def run_update(self, confirm=True):
         """클라우드 폴더·다운로드·카톡 받은 파일·USB 의 최신 GateGuard.zip 으로 업데이트 (update.bat 실행 후 종료)."""
         script = os.path.join(base_dir(), "update.bat")
         if not os.path.exists(script):
             messagebox.showinfo("업데이트", "업데이트는 L540에서 빌드한 GateGuard.exe 폴더에서 쓸 수 있습니다.\n"
                                 "(이 폴더에 update.bat 이 없습니다)", parent=self.root)
             return
-        if not messagebox.askyesno(
+        if confirm and not messagebox.askyesno(
                 "업데이트", "가장 최근 GateGuard.zip 을 찾아 업데이트합니다.\n"
                 "(구글 드라이브·OneDrive 의 GateGuard_release, 다운로드, 바탕화면, 카카오톡 받은 파일, USB)\n\n"
                 "프로그램이 잠시 꺼졌다가 자동으로 다시 켜집니다.\n(ROI·설정·학습·녹화는 그대로 유지)\n\n진행할까요?",
@@ -998,6 +1041,7 @@ def _windows_tweaks(root):
 
 
 def run_app(start_demo=False):
+    updates.quiet_drive_errors()
     if sys.platform.startswith("win"):
         try:
             import ctypes

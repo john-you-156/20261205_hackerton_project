@@ -23,7 +23,7 @@ if not exist "dist\GateGuard.zip" (
 )
 if exist "dist\GateGuard.zip" (
   echo [ZIP] OK: %CD%\dist\GateGuard.zip
-  start "" explorer /select,"%CD%\dist\GateGuard.zip"
+  if not defined GG_QUIET start "" explorer /select,"%CD%\dist\GateGuard.zip"
   set "RC=0"
 ) else (
   echo [ZIP] Failed. Copy the whole folder dist\GateGuard to the Victus instead - it works the same.

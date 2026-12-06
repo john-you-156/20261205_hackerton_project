@@ -22,3 +22,5 @@ models/*.pt
 # 개인 PC 설정
 release_target.txt
 update_source.txt
+auto_build.log
+.auto_build.lock
