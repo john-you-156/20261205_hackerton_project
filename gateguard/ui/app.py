@@ -244,7 +244,7 @@ class GateGuardApp:
         c.bind("<B1-Motion>", self.on_drag)
         c.bind("<ButtonRelease-1>", self.on_release)
         c.bind("<Motion>", self.on_motion)
-        c.bind("<Leave>", lambda _e: self._hide_loupe())
+        c.bind("<Leave>", self._on_leave)
         # 확대(돋보기): Ctrl+휠(또는 휠) = 확대·축소(root 바인딩), 오른쪽/가운데 버튼 끌기 = 이동, 오른쪽 클릭(안 끌면) = ROI 메뉴
         for btn in ("2", "3"):
             c.bind(f"<Button-{btn}>", self.on_pan_start)
@@ -653,6 +653,7 @@ class GateGuardApp:
         return ox + p[0] * w * s, oy + p[1] * h * s
 
     def on_press(self, e):
+        self.mouse = (e.x, e.y)
         p = self._to_norm(e.x, e.y)
         if p is None or self.mode == "view":
             return
@@ -673,6 +674,7 @@ class GateGuardApp:
                 self._finish_calib()
                 return
         self._redraw_draft()
+        self._update_loupe()
 
     def on_drag(self, e):
         self.mouse = (e.x, e.y)
@@ -1624,19 +1626,23 @@ class GateGuardApp:
             self._redraw_draft()
         self._zoom_label()
         self.canvas.tag_raise("draft")
-        self.canvas.tag_raise("loupe")
+        if self.mode in LOUPE_MODES:
+            self._update_loupe()
+        else:
+            self.canvas.tag_raise("loupe")
 
     # ------------------------------------------------------------------ 확대(돋보기)
     def _rerender(self):
         if self._last_shown is not None:
             self._show_frame(self._last_shown)
-        self._update_loupe()
+        else:
+            self._update_loupe()
 
     def _zoom_label(self):
         c = self.canvas
         c.delete("zoomlbl")
         if self.zoom > 1.0:
-            text = f"🔍 {self.zoom:.1f}배   오른쪽 버튼 끌기: 이동 · 0 키: 원래 크기"
+            text = f"🔍 {self.zoom:.1f}배   Ctrl+휠: 확대·축소 · 오른쪽 끌기: 이동 · 0 키: 원래 크기"
             if self.mode in ("learn", "pick"):
                 text += "   (학습용 원본 화면: 글자·박스 숨김)"
             c.create_text(11, 11, anchor="nw", text=text, fill="black", font=("", 11, "bold"), tags="zoomlbl")
@@ -1714,6 +1720,10 @@ class GateGuardApp:
         self._loupe_pending = False
         self._loupe_t = time.time()
         self._update_loupe()
+
+    def _on_leave(self, _e=None):
+        self.mouse = None
+        self._hide_loupe()
 
     def _hide_loupe(self):
         self.canvas.delete("loupe")
