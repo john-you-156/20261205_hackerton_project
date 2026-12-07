@@ -54,16 +54,19 @@ def _circular_stats(hues):
     return mean, std
 
 
-def color_model_from_region(region_bgr, off_region=None):
+def color_model_from_region(region_bgr, off_region=None, region_mask=None):
     """영역 안에서 '색이 있는 밝은 픽셀'(불빛)을 골라 색 범위를 만든다.
 
     off_region(같은 위치의 정상 화면)이 있으면 평소와 달라진 픽셀만 불빛 후보로 본다.
+    region_mask(2D uint8)가 있으면 마스크 안쪽 픽셀만 사용한다.
     반환: {"hsv": [h, s, v], "tol": [h_tol, s_tol, v_tol]} 또는 None
     """
     if region_bgr is None or region_bgr.size == 0:
         return None
     hsv = cv2.cvtColor(region_bgr, cv2.COLOR_BGR2HSV).reshape(-1, 3).astype(np.float64)
     keep = (hsv[:, 1] >= 50) & (hsv[:, 2] >= 90)
+    if region_mask is not None and region_mask.shape == region_bgr.shape[:2]:
+        keep &= (region_mask.reshape(-1) > 0)
     if off_region is not None and off_region.shape == region_bgr.shape:
         diff = cv2.absdiff(region_bgr, off_region).max(axis=2).reshape(-1)
         changed = keep & (diff >= 40)
@@ -129,10 +132,11 @@ def hue_name(hsv):
     return next(name for limit, name in HUE_NAMES if h < limit) + " 계열"
 
 
-def learn_on(work_bgr, region_px, off_work=None):
+def learn_on(work_bgr, region_px, off_work=None, poly_mask=None):
     """켜진 불빛 영역(작업 영상 픽셀 좌표 x1,y1,x2,y2)에서 색·형태 예시 하나를 만든다.
 
     off_work: 같은 크기의 정상(꺼짐) 화면. 있으면 평소와 달라진 부분만 불빛으로 본다.
+    poly_mask: 전체 작업 영상 크기의 자유 다각형 마스크(선택). 있으면 안쪽 픽셀만 학습.
     반환: (sample, "") 또는 (None, 오류 메시지)
     """
     h, w = work_bgr.shape[:2]
@@ -143,10 +147,13 @@ def learn_on(work_bgr, region_px, off_work=None):
         return None, "영역이 너무 작습니다."
     region = work_bgr[y1:y2, x1:x2]
     off_region = off_work[y1:y2, x1:x2] if off_work is not None and off_work.shape == work_bgr.shape else None
-    model = color_model_from_region(region, off_region)
+    rmask = poly_mask[y1:y2, x1:x2] if poly_mask is not None and poly_mask.shape == (h, w) else None
+    model = color_model_from_region(region, off_region, region_mask=rmask)
     if model is None:
         return None, "선택한 범위에서 색이 있는 불빛을 찾지 못했습니다.\n불이 켜진 장면에서 불빛을 감싸 주세요."
     mask = lamp_mask(cv2.cvtColor(region, cv2.COLOR_BGR2HSV), bounds_of(model))
+    if rmask is not None:
+        mask = cv2.bitwise_and(mask, rmask)
     n, labels, stats, cents = cv2.connectedComponentsWithStats(mask, connectivity=8)
     if n <= 1:
         return None, "불빛 모양을 찾지 못했습니다. 범위를 불빛에 조금 더 맞춰 주세요."

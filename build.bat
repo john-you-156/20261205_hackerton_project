@@ -80,6 +80,10 @@ if exist "models\yolov8n.onnx" (
   if not exist "dist\GateGuard\models" mkdir "dist\GateGuard\models"
   copy /y "models\yolov8n.onnx" "dist\GateGuard\models\" >nul
 )
+if exist "models\face_detection_yunet_2023mar.onnx" (
+  if not exist "dist\GateGuard\models" mkdir "dist\GateGuard\models"
+  copy /y "models\face_detection_yunet_2023mar.onnx" "dist\GateGuard\models\" >nul
+)
 copy /y README.md "dist\GateGuard\" >nul
 > "dist\GateGuard\run_demo.bat" echo @start "" "%%~dp0GateGuard.exe" --demo
 copy /y "tools\update_app.bat" "dist\GateGuard\update.bat" >nul

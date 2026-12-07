@@ -26,6 +26,10 @@ DEFAULTS = {
     "calib": None,
     # 영상 확대 구역 [x1, y1, x2, y2] (보정된 화면 기준 비율). None = 전체 화면. 이 구역만 키워서 감시·녹화
     "crop": None,
+    # 화면·조작 설정 (Ctrl 정밀 이동 속도: 75 / 50 / 25 %)
+    "ui": {
+        "ctrl_slow_pct": 50,
+    },
     "work_width": 960,
     # ROI 박스: {"id": 1, "name": "빨간불 1", "points": [[x, y] x4], "mode": "color",
     #            "learn": {"on": [켜짐 예시(색 범위+형태)...], "off": "정상 화면 png 파일명"}}
@@ -92,6 +96,7 @@ DEFAULTS = {
         "ntfy_topic": "",
         "send_photo": True,
         "send_video": True,
+        "mask_faces": True,              # 텔레그램 전송 사진·영상만 얼굴 자동 마스킹 (PC 원본 유지)
         "notify_signal_lost": True,
         "notify_arm": False,             # 감시 시작·중지도 알림
     },

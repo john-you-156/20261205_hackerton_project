@@ -12,6 +12,7 @@ from tkinter import messagebox, ttk
 
 import cv2
 
+from ..facemask import MASKER
 from ..notifier import TelegramClient, parse_chat_ids
 from .dialogs import _Modal
 
@@ -37,6 +38,7 @@ class TelegramDialog(_Modal):
             "station": tk.StringVar(value=n.get("station_name", "")),
             "send_photo": tk.BooleanVar(value=bool(n.get("send_photo", True))),
             "send_video": tk.BooleanVar(value=bool(n.get("send_video", True))),
+            "mask_faces": tk.BooleanVar(value=bool(n.get("mask_faces", True))),
             "notify_signal_lost": tk.BooleanVar(value=bool(n.get("notify_signal_lost", True))),
             "notify_arm": tk.BooleanVar(value=bool(n.get("notify_arm", False))),
             "manual": tk.StringVar(value=""),
@@ -88,6 +90,10 @@ class TelegramDialog(_Modal):
         ttk.Checkbutton(row, text="사건 영상 (앞뒤 10초)", variable=self.v["send_video"]).pack(side="left", padx=8)
         ttk.Checkbutton(row, text="영상 끊김", variable=self.v["notify_signal_lost"]).pack(side="left")
         ttk.Checkbutton(row, text="감시 시작·중지", variable=self.v["notify_arm"]).pack(side="left", padx=8)
+        row2 = ttk.Frame(s3)
+        row2.pack(fill="x", pady=(6, 0))
+        ttk.Checkbutton(row2, text=f"사람 얼굴 자동 마스킹 (전송 사진·영상만, PC 원본 유지 · {MASKER.backend_label()})",
+                        variable=self.v["mask_faces"]).pack(side="left")
 
         bottom = ttk.Frame(f)
         bottom.pack(fill="x", pady=(12, 0))
@@ -198,6 +204,7 @@ class TelegramDialog(_Modal):
             return
         frame = self.frame_getter() if self.frame_getter else None
         station = self.v["station"].get().strip()
+        do_mask = bool(self.v["mask_faces"].get())
         self.chat_status.set("테스트 전송 중…")
 
         def work():
@@ -210,7 +217,8 @@ class TelegramDialog(_Modal):
             if frame is not None:
                 path = os.path.join(tempfile.gettempdir(), f"gg_test_{int(time.time())}.jpg")
                 try:
-                    ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+                    img = MASKER.mask_frame(frame)[0] if do_mask else frame
+                    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 85])
                     with open(path, "wb") as fp:
                         fp.write(buf.tobytes())
                     client.send_photo(path, f"🔔 [{station}] 테스트 사진 (지금 화면)")
@@ -239,7 +247,7 @@ class TelegramDialog(_Modal):
         n["telegram_chat_id"] = ",".join(cid for cid, _ in self.chats)
         n["telegram_chat_names"] = {cid: name for cid, name in self.chats if name}
         n["station_name"] = self.v["station"].get().strip()
-        for key in ("send_photo", "send_video", "notify_signal_lost", "notify_arm"):
+        for key in ("send_photo", "send_video", "mask_faces", "notify_signal_lost", "notify_arm"):
             n[key] = bool(self.v[key].get())
         if n["telegram_enabled"] and not (n["telegram_token"] and self.chats):
             if not messagebox.askyesno("텔레그램", "토큰이나 받는 사람이 없어 알림이 가지 않습니다.\n그래도 저장할까요?",

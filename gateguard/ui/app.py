@@ -1,4 +1,5 @@
 """메인 화면."""
+import copy
 import os
 import queue
 import subprocess
@@ -23,6 +24,7 @@ from ..overlay import draw_rois
 from ..pipeline import Monitor
 from ..combine import prune_members
 from ..detector import BRIGHT_DEFAULTS, auto_threshold, entry_arrow, guess_entry_dir, white_mask
+from .binary_monitor import BinaryMonitorWindow
 from .dialogs import AlarmRulesDialog, BrightDialog, EntryDialog, SettingsDialog, SourceDialog, ZoneDialog
 from .player import EventPlayer, FileClipSource, LiveClipSource
 from .playbar import PlaybackBar
@@ -37,9 +39,10 @@ MENU_LABELS = {"roi": "감지·ROI", "screen": "화면", "manage": "경보·설�
 MODE_GROUP = {"rect": "roi", "free": "roi", "learn": "roi", "bright": "roi", "entry": "roi", "line": "roi",
               "calib": "screen", "crop": "screen"}
 
-TWO_POINT = ("line", "rect", "learn", "pick", "entry", "crop", "bright")
+TWO_POINT = ("line", "rect", "pick", "entry", "crop", "bright")
+FREEHAND = ("free", "learn")
 
-ZOOM_HINT = "   |   🔍 Ctrl+휠(또는 휠): 확대·축소, 오른쪽 버튼 끌기: 이동, 0 키: 원래 크기"
+ZOOM_HINT = "   |   🔍 Ctrl+휠(또는 휠): 확대·축소, Ctrl+이동: 정밀 감속, 오른쪽 끌기: 이동, 0 키: 원래 크기"
 LOUPE_MODES = ("learn", "pick", "rect", "free", "calib", "entry", "crop", "bright")  # 커서 옆 돋보기 창을 띄우는 설정
 LOUPE_PX = 180   # 돋보기 창 크기(화면 픽셀)
 LOUPE_MAG = 6    # 돋보기 배율(영상 1픽셀 → 6픽셀)
@@ -47,11 +50,10 @@ LOUPE_HIDE_SCALE = 4.0  # 화면이 이미 이만큼 확대돼 있으면 돋보�
 MAX_ZOOM = 16.0
 
 HINTS = {
-    "view": "ROI 위에서 마우스 오른쪽 클릭 → 이름 변경 / 색상 추출 / 삭제   |   Space: 알람 해제",
-    "rect": "ROI 박스: 감지할 구역을 드래그해서 네모로 그리세요. 불빛에 딱 맞게 작게! (Esc 취소)",
-    "free": "자유 ROI (연필): 왼쪽 버튼을 누른 채 연필처럼 테두리를 따라 그리세요. 떼면 자동으로 닫힙니다 (Esc 취소)",
-    "learn": "켜짐 학습: 경고등이 켜진 장면에서 불빛을 드래그로 조금 넉넉히 감싸세요. 순간이면 먼저 '화면 정지'. "
-             "박스가 없으면 자동으로 만들어집니다 (Esc 취소)",
+    "view": "ROI 오른쪽 클릭 → 설정/복사/이진화 모니터 · 빈 곳 오른쪽 클릭/Ctrl+V → 붙여넣기   |   Space: 알람 해제",
+    "rect": "ROI 박스: 감지할 구역을 드래그해서 네모로 그리세요. Ctrl 누른 채 움직이면 천천히 정밀 이동! (Esc 취소)",
+    "free": "자유 ROI (연필): 왼쪽 버튼을 누른 채 연필처럼 테두리를 따라 그리세요. Ctrl 누른 채 이동 = 정밀 감속 (Esc 취소)",
+    "learn": "켜짐 학습 (연필): 켜진 불빛 테두리를 연필처럼 따라 그리세요. Ctrl 누른 채 이동 = 정밀 감속 · 순간이면 먼저 '화면 정지' (Esc 취소)",
     "pick": "색상 범위 추출(학습 안 된 박스용 기본 색): 불빛 부분을 드래그로 감싸세요 (Esc 취소)",
     "entry": "연속 입장 박스: 게이트 통로(사람이 지나가는 길)를 덮도록 드래그하세요. 통로 하나에 박스 하나. "
              "다 그리면 지나가는 방향(양방향/한 방향)을 고릅니다 (Esc 취소)",
@@ -93,6 +95,11 @@ class GateGuardApp:
         self.mode = "view"
         self.draft = []
         self.mouse = None
+        self._ctrl_slow = False
+        self._raw_mouse = None
+        self._eff_mouse = None
+        self._roi_clip = None     # 복사한 ROI(영역 + 켜짐 학습 + 설정)
+        self.bin_mon = None       # 실시간 ROI 이진화 상태 모니터 창
         self.press_xy = None
         self.view = None  # (scale, ox, oy, w, h): 캔버스 x = ox + 영상 x × scale (확대·이동 포함)
         self.zoom = 1.0           # 화면 확대 배율(휠)
@@ -140,6 +147,12 @@ class GateGuardApp:
         root.bind("<space>", lambda _e: self.ack_alarm())
         root.bind("<Escape>", lambda _e: self.cancel_draw())
         root.bind("<Key-0>", lambda _e: self.reset_zoom())
+        root.bind("<KeyRelease-Control_L>", lambda _e: self._exit_ctrl_slow())
+        root.bind("<KeyRelease-Control_R>", lambda _e: self._exit_ctrl_slow())
+        root.bind("<Control-c>", lambda _e: self._shortcut_copy())
+        root.bind("<Control-C>", lambda _e: self._shortcut_copy())
+        root.bind("<Control-v>", lambda _e: self._shortcut_paste())
+        root.bind("<Control-V>", lambda _e: self._shortcut_paste())
         for seq in ("<MouseWheel>", "<Control-MouseWheel>", "<Button-4>", "<Button-5>",
                     "<Control-Button-4>", "<Control-Button-5>"):
             root.bind(seq, self.on_wheel)
@@ -214,6 +227,8 @@ class GateGuardApp:
         divider(sub_screen, color="#44506a", pady=6)
         self.btn_crop = button(sub_screen, "⤢ 영상 확대", self.start_crop, style=SUB_BTN, pady=5, fg="#ffd84d")
         button(sub_screen, "🔍 확대 초기화", self.reset_zoom, style=SUB_BTN, pady=5, fg="#c9d1e0")
+        divider(sub_screen, color="#44506a", pady=6)
+        button(sub_screen, "📊 이진화 모니터", lambda: self.open_binary_monitor(), style=SUB_BTN, pady=5, fg="#7be0ff")
 
         sub_manage = make_sub("manage")
         button(sub_manage, "시험 경보", self.test_alarm, style=SUB_BTN, pady=5)
@@ -395,8 +410,9 @@ class GateGuardApp:
         res = SettingsDialog(self.root, cfg).show()
         if not res:
             return
-        for key in ("detect", "color", "alarm", "record", "work_width"):
-            self.config[key] = res[key]
+        for key in ("detect", "color", "alarm", "record", "work_width", "ui"):
+            if key in res:
+                self.config[key] = res[key]
         self.config.save()
         self.monitor.reload_settings()
         if res.get("work_width") != old_width:
@@ -406,11 +422,66 @@ class GateGuardApp:
 
     # ------------------------------------------------------------------ ROI 그리기
     def _mode_cursor(self):
-        if self.mode == "free":
+        if self.mode in FREEHAND:
             return "pencil"
-        if self.mode in ("pick", "learn"):
+        if self.mode == "pick":
             return "tcross"
         return "crosshair"
+
+    def _ctrl_scale(self):
+        pct = int((self.config.data.get("ui") or {}).get("ctrl_slow_pct", 50))
+        if pct not in (25, 50, 75):
+            pct = 50
+        return pct / 100.0
+
+    def _draw_prec_cursor(self, x, y):
+        c = self.canvas
+        c.delete("prec_cursor")
+        for a, b in (((x - 12, y), (x - 3, y)), ((x + 3, y), (x + 12, y)),
+                     ((x, y - 12), (x, y - 3)), ((x, y + 3), (x, y + 12))):
+            c.create_line(a[0], a[1], b[0], b[1], fill="#ff2a2a", width=2, tags="prec_cursor")
+        c.create_oval(x - 1, y - 1, x + 1, y + 1, fill="#ff2a2a", outline="#ff2a2a", tags="prec_cursor")
+        pct = int(round(self._ctrl_scale() * 100))
+        y_lbl = 34 if self.zoom > 1.0 else 10
+        txt = f"🐢 정밀 이동 {pct}% (Ctrl 누름)"
+        c.create_text(11, y_lbl + 1, anchor="nw", text=txt, fill="black", font=("", 10, "bold"), tags="prec_cursor")
+        c.create_text(10, y_lbl, anchor="nw", text=txt, fill="#ff8080", font=("", 10, "bold"), tags="prec_cursor")
+        c.tag_raise("prec_cursor")
+
+    def _exit_ctrl_slow(self):
+        if not self._ctrl_slow:
+            return
+        self._ctrl_slow = False
+        self.canvas.delete("prec_cursor")
+        self.canvas.configure(cursor=self._mode_cursor() if self.mode != "view" else "crosshair")
+
+    def _pointer(self, e):
+        """Ctrl 키를 누른 채 그리기 모드에서 움직이면 마우스 이동 속도를 설정 비율(75/50/25%)로 감속."""
+        ctrl = bool(getattr(e, "state", 0) & 0x4) and self.mode != "view"
+        if ctrl:
+            if not self._ctrl_slow or self._raw_mouse is None or self._eff_mouse is None:
+                self._eff_mouse = (float(e.x), float(e.y))
+                self._raw_mouse = (e.x, e.y)
+                self._ctrl_slow = True
+                self.canvas.configure(cursor="none")
+            else:
+                dx = e.x - self._raw_mouse[0]
+                dy = e.y - self._raw_mouse[1]
+                scale = self._ctrl_scale()
+                cw = max(1, self.canvas.winfo_width())
+                ch = max(1, self.canvas.winfo_height())
+                ex = min(max(0.0, self._eff_mouse[0] + dx * scale), float(cw - 1))
+                ey = min(max(0.0, self._eff_mouse[1] + dy * scale), float(ch - 1))
+                self._eff_mouse = (ex, ey)
+                self._raw_mouse = (e.x, e.y)
+            ix, iy = int(round(self._eff_mouse[0])), int(round(self._eff_mouse[1]))
+            self._draw_prec_cursor(ix, iy)
+            return ix, iy
+        if self._ctrl_slow:
+            self._exit_ctrl_slow()
+        self._raw_mouse = (e.x, e.y)
+        self._eff_mouse = (float(e.x), float(e.y))
+        return e.x, e.y
 
     def set_mode(self, mode):
         if self.monitor.get_display()[0] is None:
@@ -502,6 +573,7 @@ class GateGuardApp:
         self.draft = []
         self.press_xy = None
         self.learn_target = None
+        self._exit_ctrl_slow()
         self.canvas.delete("draft")
         self._hide_loupe()
         if self.zoom > 1.0:
@@ -653,17 +725,18 @@ class GateGuardApp:
         return ox + p[0] * w * s, oy + p[1] * h * s
 
     def on_press(self, e):
-        self.mouse = (e.x, e.y)
-        p = self._to_norm(e.x, e.y)
+        x, y = self._pointer(e)
+        self.mouse = (x, y)
+        p = self._to_norm(x, y)
         if p is None or self.mode == "view":
             return
-        if self.mode == "free":
+        if self.mode in FREEHAND:
             self.draft = [p]
-            self.press_xy = (e.x, e.y)
+            self.press_xy = (x, y)
         elif self.mode in TWO_POINT:
             if not self.draft:
                 self.draft = [p]
-                self.press_xy = (e.x, e.y)
+                self.press_xy = (x, y)
             else:
                 self._finish_two_point(p)
                 return
@@ -677,12 +750,13 @@ class GateGuardApp:
         self._update_loupe()
 
     def on_drag(self, e):
-        self.mouse = (e.x, e.y)
-        if self.mode == "free" and self.draft:
-            p = self._to_norm(e.x, e.y)
+        x, y = self._pointer(e)
+        self.mouse = (x, y)
+        if self.mode in FREEHAND and self.draft:
+            p = self._to_norm(x, y)
             if p is not None and self.view:
                 lx, ly = self._to_canvas(self.draft[-1])
-                if (e.x - lx) ** 2 + (e.y - ly) ** 2 >= 9 and len(self.draft) < 2000:
+                if (x - lx) ** 2 + (y - ly) ** 2 >= 9 and len(self.draft) < 2000:
                     self.draft.append(p)
             self._redraw_draft()
         elif self.mode in TWO_POINT:
@@ -696,24 +770,30 @@ class GateGuardApp:
             self.root.after(25, self._loupe_trailing)
 
     def on_release(self, e):
-        if self.mode == "free":
+        x, y = self._pointer(e)
+        self.mouse = (x, y)
+        if self.mode in FREEHAND:
             if self.draft:
-                p = self._to_norm(e.x, e.y)
+                p = self._to_norm(x, y)
                 if p is not None and p != self.draft[-1]:
                     self.draft.append(p)
-                self._finish_free()
+                if self.mode == "free":
+                    self._finish_free()
+                else:
+                    self._finish_learn_free()
             self.press_xy = None
             return
         if self.mode not in TWO_POINT or len(self.draft) != 1 or self.press_xy is None:
             return
-        if abs(e.x - self.press_xy[0]) + abs(e.y - self.press_xy[1]) > 15:
-            p = self._to_norm(e.x, e.y)
+        if abs(x - self.press_xy[0]) + abs(y - self.press_xy[1]) > 15:
+            p = self._to_norm(x, y)
             if p is not None:
                 self._finish_two_point(p)
         self.press_xy = None
 
     def on_motion(self, e):
-        self.mouse = (e.x, e.y)
+        x, y = self._pointer(e)
+        self.mouse = (x, y)
         if (self.mode in TWO_POINT or self.mode == "calib") and self.draft:
             self._redraw_draft()
         now = time.time()
@@ -730,6 +810,17 @@ class GateGuardApp:
         hit = self._hit_test(e.x, e.y)
         if hit:
             self._roi_menu(hit, e)
+        elif self._roi_clip is not None:
+            p = self._to_norm(e.x, e.y)
+            if p is not None:
+                menu = tk.Menu(self.root, tearoff=0)
+                cname = self._roi_clip.get("name", "ROI")
+                menu.add_command(label=f"📋 여기에 붙여넣기 ({cname})",
+                                 command=lambda pt=p: self.paste_roi(pt))
+                try:
+                    menu.tk_popup(e.x_root, e.y_root)
+                finally:
+                    menu.grab_release()
 
     def _finish_two_point(self, p2):
         if self.mode in ("pick", "learn") and self.view:
@@ -1000,12 +1091,45 @@ class GateGuardApp:
         if self.frozen:
             self.toggle_freeze()
 
+    def _finish_learn_free(self):
+        """연필로 자유롭게 그린 켜짐 학습 영역에서 색·형태를 학습한다."""
+        if len(self.draft) < 3 or not self.view:
+            self.draft = []
+            self.canvas.delete("draft")
+            return
+        cpts = [self._to_canvas(p) for p in self.draft]
+        xs, ys = [p[0] for p in cpts], [p[1] for p in cpts]
+        if max(xs) - min(xs) < 4 or max(ys) - min(ys) < 4:
+            self.draft = []
+            self.canvas.delete("draft")
+            return
+        clean = self._current_clean()
+        if clean is None:
+            self.draft = []
+            self.canvas.delete("draft")
+            return
+        h, w = clean.shape[:2]
+        nxs = [p[0] for p in self.draft]
+        nys = [p[1] for p in self.draft]
+        nx1, nx2 = min(nxs), max(nxs)
+        ny1, ny2 = min(nys), max(nys)
+        poly_mask = geo.poly_mask(self.draft, w, h)
+        if cv2.countNonZero(poly_mask) < 3:
+            self.draft = []
+            self.canvas.delete("draft")
+            self.log("켜짐 학습 영역이 너무 작습니다. 조금 더 넓게 그려 주세요.", to_file=False)
+            return
+        self._apply_learn_region(clean, (nx1, ny1, nx2, ny2), poly_mask=poly_mask)
+
     def _finish_learn(self, p2):
         clean = self._current_clean()
         if clean is None:
             return
+        self._apply_learn_region(clean, self._norm_rect(self.draft[0], p2), poly_mask=None)
+
+    def _apply_learn_region(self, clean, norm_box, poly_mask=None):
         h, w = clean.shape[:2]
-        nx1, ny1, nx2, ny2 = self._norm_rect(self.draft[0], p2)
+        nx1, ny1, nx2, ny2 = norm_box
         region = (nx1 * w, ny1 * h, nx2 * w, ny2 * h)
         cx, cy = (nx1 + nx2) / 2, (ny1 + ny2) / 2
         zones = [z for z in self.config["zones"] if z.get("mode", "color") == "color"]
@@ -1026,7 +1150,7 @@ class GateGuardApp:
             bx1, by1 = max(0.0, nx1 - pad_x), max(0.0, ny1 - pad_y)
             bx2, by2 = min(1.0, nx2 + pad_x), min(1.0, ny2 + pad_y)
             zid = self.config.next_id("zones")
-            zone = {"id": zid, "name": f"빨간불 {zid}", "mode": "color",
+            zone = {"id": zid, "name": f"ROI {zid}", "mode": "color",
                     "points": [[round(bx1, 4), round(by1, 4)], [round(bx2, 4), round(by1, 4)],
                                [round(bx2, 4), round(by2, 4)], [round(bx1, 4), round(by2, 4)]]}
             self.config["zones"] = self.config["zones"] + [zone]
@@ -1039,10 +1163,12 @@ class GateGuardApp:
             if off_img is not None and zx2 > zx1 and zy2 > zy1:
                 off_full = clean.copy()
                 off_full[zy1:zy2, zx1:zx2] = cv2.resize(off_img, (zx2 - zx1, zy2 - zy1))
-        sample, err = learn.learn_on(clean, region, off_full)
+        sample, err = learn.learn_on(clean, region, off_full, poly_mask=poly_mask)
         if sample is None:
             if created:
                 self.config["zones"] = [z for z in self.config["zones"] if z["id"] != zone["id"]]
+            self.draft = []
+            self.canvas.delete("draft")
             messagebox.showinfo("켜짐 학습", err, parent=self.root)
             return
         stamp = time.strftime("%Y%m%d_%H%M%S")
@@ -1051,7 +1177,7 @@ class GateGuardApp:
                 f"(H {sample['color']['hsv'][0]}±{sample['color']['tol'][0]}), "
                 f"불빛 {sh['w'] * w:.0f}x{sh['h'] * h:.0f}px")
         if not messagebox.askyesno("켜짐 학습", f"{info}\n\n찾은 불빛 색이 실제 경고등 색과 맞나요?\n"
-                                   "(아니오: 저장하지 않음 → 불이 켜진 장면에서 다시 드래그)", parent=self.root):
+                                   "(아니오: 저장하지 않음 → 불이 켜진 장면에서 다시 그려 주세요)", parent=self.root):
             if created:
                 self.config["zones"] = [z for z in self.config["zones"] if z["id"] != zone["id"]]
             self.cancel_draw()
@@ -1065,7 +1191,7 @@ class GateGuardApp:
             it["learn"] = lc
 
         self._update_item("zones", zone["id"], add)
-        self.log(info + (" (박스 자동 생성)" if created else ""))
+        self.log(info + (" (ROI 자동 생성)" if created else ""))
         self.cancel_draw()
         if self.frozen:
             self.toggle_freeze()
@@ -1292,21 +1418,24 @@ class GateGuardApp:
         pts = [self._to_canvas(p) for p in self.draft]
         color = {"rect": "#ff4d4d", "free": "#ff4d4d", "line": "#ffd84d", "calib": "#33dd66", "learn": "#5ad1ff",
                  "pick": "#ffffff", "entry": "#ff9b3d", "crop": "#ffd84d", "bright": "#00dcff"}.get(self.mode, "white")
-        if self.mode == "free":
+        if self.mode in FREEHAND:
             if len(pts) >= 2:
                 flat = [v for xy in pts for v in xy]
                 c.create_line(*flat, fill=color, width=2, tags="draft")
+                guide = "#a0e8ff" if self.mode == "learn" else "#ff9999"
                 c.create_line(pts[-1][0], pts[-1][1], pts[0][0], pts[0][1],
-                              fill="#ff9999", width=1, dash=(4, 4), tags="draft")
+                              fill=guide, width=1, dash=(4, 4), tags="draft")
             x0, y0 = pts[0]
             c.create_oval(x0 - 3, y0 - 3, x0 + 3, y0 + 3, fill="#ffd84d", outline="black", tags="draft")
             c.tag_raise("loupe")
+            c.tag_raise("prec_cursor")
             return
-        if self.mode in ("rect", "learn", "pick", "entry", "crop", "bright"):
+        if self.mode in ("rect", "pick", "entry", "crop", "bright"):
             if self.mouse:
                 (x1, y1), (x2, y2) = pts[0], self.mouse
                 c.create_rectangle(x1, y1, x2, y2, outline=color, width=2, dash=(6, 3), tags="draft")
                 c.tag_raise("loupe")
+                c.tag_raise("prec_cursor")
             return
         if self.mouse and self.mode in ("line", "calib"):
             pts_line = pts + [self.mouse]
@@ -1343,10 +1472,25 @@ class GateGuardApp:
         menu = tk.Menu(self.root, tearoff=0)
         menu.add_command(label=item.get("name", ""), state="disabled")
         menu.add_separator()
+        click_pt = self._to_norm(e.x, e.y)
+
+        def add_clip_items(allow_learn_paste=False):
+            menu.add_separator()
+            menu.add_command(label="📋 복사 (영역 + 학습·설정)", command=lambda: self.copy_roi(rid))
+            if self._roi_clip is not None:
+                cname = self._roi_clip.get("name", "ROI")
+                menu.add_command(label=f"📋 여기에 붙여넣기 ({cname})",
+                                 command=lambda pt=click_pt: self.paste_roi(pt))
+                if allow_learn_paste and ((self._roi_clip.get("learn") or {}).get("on")):
+                    menu.add_command(label=f"◎ '{cname}'의 켜짐 학습만 이 ROI에 붙여넣기",
+                                     command=lambda: self.paste_learn_to(rid))
+
         if kind == "zones" and item.get("mode") == "bright":
+            menu.add_command(label="📊 이진화 상태 모니터 창 열기", command=lambda: self.open_binary_monitor(rid))
             menu.add_command(label="흰색 면적 설정… (밝기 기준값·평소·몇 배)", command=lambda: self.edit_bright(rid))
             menu.add_command(label="지금 장면을 평소로 학습 (불 꺼졌을 때)", command=lambda: self.relearn_bright(rid))
             menu.add_command(label="이름 변경…", command=lambda: self._rename(kind, rid))
+            add_clip_items(allow_learn_paste=False)
             menu.add_separator()
             menu.add_command(label="빨간불(색상) 감지로 되돌리기", command=lambda: self._set_zone_mode(rid, "color"))
             menu.add_command(label="삭제", command=lambda: self._delete(kind, rid))
@@ -1359,6 +1503,7 @@ class GateGuardApp:
             menu.add_command(label="연속 입장 조건 설정… (양방향/한 방향·몇 초 안 몇 명)",
                              command=lambda: self.edit_entry(rid))
             menu.add_command(label="이름 변경…", command=lambda: self._rename(kind, rid))
+            add_clip_items(allow_learn_paste=False)
             menu.add_separator()
             menu.add_command(label="삭제", command=lambda: self._delete(kind, rid))
             try:
@@ -1367,6 +1512,7 @@ class GateGuardApp:
                 menu.grab_release()
             return
         if kind == "zones":
+            menu.add_command(label="📊 이진화 상태 모니터 창 열기", command=lambda: self.open_binary_monitor(rid))
             menu.add_command(label="감시 조건 설정… (점등/점멸·학습)", command=lambda: self.edit_zone(rid))
         menu.add_command(label="이름 변경…", command=lambda: self._rename(kind, rid))
         if kind == "zones":
@@ -1380,13 +1526,14 @@ class GateGuardApp:
             menu.add_command(label="감지 방식: 흰색 면적(밝기 이진화)로 바꾸기…", command=lambda: self.to_bright(rid))
             menu.add_separator()
             lc = item.get("learn") or {}
-            menu.add_command(label=f"켜짐 학습 (불빛 드래그)…   현재 {len(lc.get('on') or [])}개",
+            menu.add_command(label=f"켜짐 학습 (연필 그리기)…   현재 {len(lc.get('on') or [])}개",
                              command=lambda: self.start_learn(rid))
             menu.add_command(label="영상 구간(A~B)으로 점멸 자동 학습…", command=lambda: self.learn_segment(rid))
             menu.add_command(label="정상(꺼짐) 상태 학습" + ("  ✓" if lc.get("off") else ""),
                              command=lambda: self.learn_off(rid))
             if lc:
                 menu.add_command(label="학습 초기화", command=lambda: self.reset_learning(rid))
+            add_clip_items(allow_learn_paste=(item.get("mode", "color") == "color"))
         if kind == "lines":
             var = tk.StringVar(value=item.get("allowed", "both"))
             self._menu_var = var
@@ -1411,6 +1558,138 @@ class GateGuardApp:
             self.config.save()
             self.monitor.rois_changed()
             self._refresh_swatch()
+
+    # ------------------------------------------------------------------ ROI 복사·붙여넣기 & 이진화 모니터
+    @staticmethod
+    def _zone_center(points):
+        xs = [p[0] for p in points]
+        ys = [p[1] for p in points]
+        return (min(xs) + max(xs)) / 2.0, (min(ys) + max(ys)) / 2.0
+
+    @staticmethod
+    def _shift_zone(zone, dx, dy):
+        z = copy.deepcopy(zone)
+        pts = z.get("points") or []
+        if pts:
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            dx = max(-min(xs), min(1.0 - max(xs), float(dx)))
+            dy = max(-min(ys), min(1.0 - max(ys), float(dy)))
+            z["points"] = [[round(min(1.0, max(0.0, p[0] + dx)), 4),
+                            round(min(1.0, max(0.0, p[1] + dy)), 4)] for p in pts]
+        lc = z.get("learn")
+        if isinstance(lc, dict):
+            lc.pop("off", None)  # 새 위치의 정상 배경은 다르므로 제외
+            shifted_on = []
+            for sample in (lc.get("on") or []):
+                s = copy.deepcopy(sample)
+                sh = s.get("shape")
+                if isinstance(sh, dict) and "cx" in sh and "cy" in sh:
+                    sh["cx"] = min(1.0, max(0.0, float(sh["cx"]) + dx))
+                    sh["cy"] = min(1.0, max(0.0, float(sh["cy"]) + dy))
+                shifted_on.append(s)
+            if shifted_on:
+                lc["on"] = shifted_on
+            else:
+                z.pop("learn", None)
+        return z
+
+    def copy_roi(self, rid):
+        zone = next((z for z in self.config["zones"] if z["id"] == rid), None)
+        if zone is None:
+            return
+        self._roi_clip = copy.deepcopy(zone)
+        n_on = len(((zone.get("learn") or {}).get("on")) or [])
+        extra = f" · 켜짐 학습 {n_on}개 포함" if n_on else ""
+        self.log(f"ROI 복사됨: {zone.get('name', f'ROI {rid}')}{extra} "
+                 "(붙여넣을 곳에서 오른쪽 클릭 → 여기에 붙여넣기, 또는 Ctrl+V)")
+
+    def paste_roi(self, target_norm=None):
+        if self._roi_clip is None or not self._roi_clip.get("points"):
+            return
+        ox, oy = self._zone_center(self._roi_clip["points"])
+        if target_norm is not None:
+            dx, dy = target_norm[0] - ox, target_norm[1] - oy
+        else:
+            dx, dy = 0.03, 0.03
+        z = self._shift_zone(self._roi_clip, dx, dy)
+        zid = self.config.next_id("zones")
+        z["id"] = zid
+        base_name = (self._roi_clip.get("name") or "ROI").replace(" (복사)", "")
+        z["name"] = f"{base_name} (복사)"
+        self.config["zones"] = self.config["zones"] + [z]
+        self.config["alarm_logic"] = prune_members(self.config.data)
+        self.config.save()
+        self.monitor.rois_changed()
+        self._refresh_swatch()
+        n_on = len(((z.get("learn") or {}).get("on")) or [])
+        extra = f" (켜짐 학습 {n_on}개 포함 — 새 위치에서 정상 상태 학습을 한 번 눌러 주세요)" if n_on else ""
+        self.log(f"ROI 붙여넣기: {z['name']}{extra}")
+
+    def paste_learn_to(self, rid):
+        if self._roi_clip is None:
+            return
+        src_on = ((self._roi_clip.get("learn") or {}).get("on")) or []
+        target = next((z for z in self.config["zones"] if z["id"] == rid), None)
+        if not src_on or target is None or target.get("mode", "color") != "color":
+            return
+        sx, sy = self._zone_center(self._roi_clip["points"])
+        tx, ty = self._zone_center(target["points"])
+        dx, dy = tx - sx, ty - sy
+        shifted = []
+        for sample in src_on:
+            s = copy.deepcopy(sample)
+            sh = s.get("shape")
+            if isinstance(sh, dict) and "cx" in sh and "cy" in sh:
+                sh["cx"] = min(1.0, max(0.0, float(sh["cx"]) + dx))
+                sh["cy"] = min(1.0, max(0.0, float(sh["cy"]) + dy))
+            shifted.append(s)
+
+        def apply(it):
+            lc = dict(it.get("learn") or {})
+            lc["on"] = (list(lc.get("on") or []) + shifted)[-learn.MAX_ON_SAMPLES:]
+            it["learn"] = lc
+
+        self._update_item("zones", rid, apply)
+        self.log(f"{target.get('name', f'ROI {rid}')}: 켜짐 학습 {len(shifted)}개 붙여넣기 완료")
+
+    def _typing_focused(self):
+        return isinstance(self.root.focus_get(), (tk.Entry, tk.Text, ttk.Entry, ttk.Spinbox))
+
+    def _shortcut_copy(self):
+        if self._typing_focused() or self.mode != "view":
+            return
+        if self.mouse and self.view:
+            hit = self._hit_test(*self.mouse)
+            if hit and hit[0] == "zones":
+                self.copy_roi(hit[1])
+                return
+        if self.config["zones"]:
+            self.copy_roi(self.config["zones"][-1]["id"])
+
+    def _shortcut_paste(self):
+        if self._typing_focused() or self.mode != "view" or self._roi_clip is None:
+            return
+        pt = self._to_norm(*self.mouse) if (self.mouse and self.view) else None
+        self.paste_roi(pt)
+
+    def open_binary_monitor(self, zone_id=None):
+        """설정된 ROI 의 이진화 상태 변화를 실시간으로 보는 별도 창을 연다."""
+        if self.bin_mon is not None and self.bin_mon.winfo_exists():
+            if zone_id is not None:
+                self.bin_mon.select_zone(zone_id)
+            else:
+                self.bin_mon.lift()
+            return
+        self.bin_mon = BinaryMonitorWindow(
+            self.root,
+            get_zones=lambda: self.config["zones"],
+            get_frame=self._clean_quiet,
+            get_size=self.monitor.work_size,
+            get_rules=lambda: self.monitor.rules,
+            on_edit=self.edit_zone,
+            initial_id=zone_id,
+        )
 
     # ------------------------------------------------------------------ 감시 조건·경보 조건
     def edit_zone(self, rid):
@@ -1630,6 +1909,8 @@ class GateGuardApp:
             self._update_loupe()
         else:
             self.canvas.tag_raise("loupe")
+        if self._ctrl_slow:
+            self.canvas.tag_raise("prec_cursor")
 
     # ------------------------------------------------------------------ 확대(돋보기)
     def _rerender(self):
@@ -1689,6 +1970,8 @@ class GateGuardApp:
             cy = yr - c.winfo_rooty()
         else:
             cx, cy = e.x, e.y
+        if self._ctrl_slow and self._eff_mouse is not None:
+            cx, cy = int(round(self._eff_mouse[0])), int(round(self._eff_mouse[1]))
         self.mouse = (cx, cy)
         up = getattr(e, "delta", 0) > 0 or getattr(e, "num", 0) == 4
         self.zoom_at(cx, cy, self.zoom * (1.25 if up else 0.8))
@@ -1723,6 +2006,7 @@ class GateGuardApp:
 
     def _on_leave(self, _e=None):
         self.mouse = None
+        self._exit_ctrl_slow()
         self._hide_loupe()
 
     def _hide_loupe(self):
@@ -1752,7 +2036,7 @@ class GateGuardApp:
         for a, b in (((c0 - 14, c0), (c0 - 3, c0)), ((c0 + 3, c0), (c0 + 14, c0)),
                      ((c0, c0 - 14), (c0, c0 - 3)), ((c0, c0 + 3), (c0, c0 + 14))):
             cv2.line(img, a, b, (0, 0, 255), 2)  # 중앙 십자 커서(빨간색)
-        if self.draft and self.mode == "free":
+        if self.draft and self.mode in FREEHAND:
             lpts = np.array([[(p[0] * w - (fx - r)) * mag, (p[1] * h - (fy - r)) * mag]
                              for p in self.draft], dtype=np.int32)
             if len(lpts) >= 2:
@@ -1982,6 +2266,11 @@ class GateGuardApp:
     def on_close(self):
         if self.monitor.armed and not messagebox.askyesno("종료", "감시 중입니다. 종료할까요?", parent=self.root):
             return
+        if self.bin_mon is not None and self.bin_mon.winfo_exists():
+            try:
+                self.bin_mon.destroy()
+            except tk.TclError:
+                pass
         try:
             self.config.save()
         except OSError:

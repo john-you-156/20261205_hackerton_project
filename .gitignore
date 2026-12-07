@@ -16,6 +16,7 @@ demo/
 
 # 모델 파일은 용량이 커서 제외 (tools/export_yolo_onnx.py 로 생성)
 models/*.onnx
+!models/face_detection_yunet_2023mar.onnx
 models/*.pt
 *.pt
 

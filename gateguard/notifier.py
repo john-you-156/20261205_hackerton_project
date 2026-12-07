@@ -11,6 +11,8 @@ import time
 
 import requests
 
+from .facemask import MASKER
+
 TELEGRAM_API = "https://api.telegram.org/bot{token}/{method}"
 
 
@@ -234,33 +236,58 @@ class Notifier:
             targets.append("텔레그램")
         if self.cfg.get("ntfy_enabled") and self.ntfy.ready:
             targets.append("ntfy")
-        for target in targets:
-            err = ""
-            partial = []
-            for attempt in range(retries):
+        if not targets:
+            return results
+        send_path = path
+        tmp_masked = None
+        if self.cfg.get("mask_faces", True) and kind in ("photo", "video") and path:
+            t0 = time.perf_counter()
+            try:
+                if kind == "photo":
+                    tmp_masked, cnt = MASKER.mask_photo_file(path)
+                else:
+                    tmp_masked, cnt = MASKER.mask_video_file(path)
+                if tmp_masked:
+                    send_path = tmp_masked
+                    dt = time.perf_counter() - t0
+                    self.log(f"[얼굴 마스킹] {item.get('tag', '')} {kind} 완료 ({dt:.2f}초, {MASKER.backend_label()})")
+            except Exception as exc:  # noqa: BLE001 - 마스킹 실패해도 전송은 계속
+                self.log(f"[얼굴 마스킹] 생략(오류): {exc}")
+                tmp_masked = None
+        try:
+            for target in targets:
+                err = ""
+                partial = []
+                for attempt in range(retries):
+                    try:
+                        if target == "텔레그램":
+                            if kind == "photo":
+                                partial = self.telegram.send_photo(send_path, caption) or []
+                            elif kind == "video":
+                                partial = self.telegram.send_video(send_path, caption) or []
+                            else:
+                                partial = self.telegram.send_text(caption) or []
+                        else:
+                            if kind in ("photo", "video"):
+                                self.ntfy.send_file(send_path, title, text)
+                            else:
+                                self.ntfy.send_text(title, text)
+                        err = ""
+                        break
+                    except Exception as exc:  # noqa: BLE001 - 네트워크 오류 등 모두 재시도
+                        err = str(exc)[:160]
+                        if attempt < retries - 1:
+                            time.sleep(2 + attempt * 3)
+                if err:
+                    results.append(f"{target} 실패 - {err}")
+                elif partial:
+                    results.append(f"{target} 일부 실패 - {'; '.join(partial)[:200]}")
+                else:
+                    results.append(f"{target} 성공")
+        finally:
+            if tmp_masked and os.path.exists(tmp_masked):
                 try:
-                    if target == "텔레그램":
-                        if kind == "photo":
-                            partial = self.telegram.send_photo(path, caption) or []
-                        elif kind == "video":
-                            partial = self.telegram.send_video(path, caption) or []
-                        else:
-                            partial = self.telegram.send_text(caption) or []
-                    else:
-                        if kind in ("photo", "video"):
-                            self.ntfy.send_file(path, title, text)
-                        else:
-                            self.ntfy.send_text(title, text)
-                    err = ""
-                    break
-                except Exception as exc:  # noqa: BLE001 - 네트워크 오류 등 모두 재시도
-                    err = str(exc)[:160]
-                    if attempt < retries - 1:
-                        time.sleep(2 + attempt * 3)
-            if err:
-                results.append(f"{target} 실패 - {err}")
-            elif partial:
-                results.append(f"{target} 일부 실패 - {'; '.join(partial)[:200]}")
-            else:
-                results.append(f"{target} 성공")
+                    os.remove(tmp_masked)
+                except OSError:
+                    pass
         return results

@@ -48,14 +48,16 @@ gateguard/combine.py        경보 조건 AND/OR 규칙
 gateguard/learn.py          경광등 켜짐/정상 학습(색 범위+형태)
 gateguard/segment_learn.py  영상 구간(A~B)에서 깜빡이는 불빛 찾기 → 점멸 조건·켜짐/정상 학습 자동, 판정으로 확인
 gateguard/recorder.py       사건 전 10초 메모리 버퍼, 이벤트 영상, 상시 녹화, 용량 정리
-gateguard/notifier.py       텔레그램 전송 큐
+gateguard/notifier.py       텔레그램 전송 큐(전송 직전 얼굴 자동 마스킹 호출)
+gateguard/facemask.py       텔레그램 전송용 사진·영상 사람 얼굴 자동 마스킹(YuNet ONNX 우선, Haar 자동 대체; PC 원본 미변경)
 gateguard/updates.py        Victus: 새 버전 ZIP·L540 상태 파일 확인
 gateguard/overlay.py        영상 위 표시(한글)
 gateguard/demo.py           합성 시연 영상(demo_gate_v2.mp4) + ROI 프리셋
 gateguard/selftest.py       화면 없는 점검 8가지
 gateguard/ui/app.py         메인 화면(돋보기·휠 확대 포함), ui/dialogs.py 설정 창들, ui/playbar.py 파일 재생 막대(오른쪽 끌기 구간 선택),
                             ui/player.py 이벤트 영상 창, ui/entry_preview.py 연속 입장 설정 창의 움직이는 예시,
-                            ui/dialogs.py BrightDialog(흰색 면적 설정: 기준값 슬라이더 + 실시간 이진화 미리보기)
+                            ui/dialogs.py BrightDialog(흰색 면적 설정: 기준값 슬라이더 + 실시간 이진화 미리보기),
+                            ui/binary_monitor.py ROI 이진화 상태 변화 실시간 모니터링 별도 창(원본·이진화·15초 그래프·전환 로그)
 tools/auto_build.py         L540 상주 자동 빌드·전달·상태 파일
 tools/update.ps1            Victus 업데이트(설정·학습·녹화 보존)
 build.bat / make_zip.bat    L540 빌드

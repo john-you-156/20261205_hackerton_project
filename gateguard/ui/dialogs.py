@@ -211,6 +211,7 @@ class SettingsDialog(_Modal):
             "min_free_gb": tk.DoubleVar(value=float(rec.get("min_free_gb", 5))),
             "rec_dir": tk.StringVar(value=str(rec.get("dir", ""))),
             "work_width": tk.StringVar(value=str(cfg.get("work_width", 960))),
+            "ctrl_slow_pct": tk.IntVar(value=int((cfg.get("ui") or {}).get("ctrl_slow_pct", 50))),
         }
         self.status = tk.StringVar(value="")
 
@@ -341,6 +342,14 @@ class SettingsDialog(_Modal):
         self._row(f, 15, "처리 해상도(가로)",
                   lambda p: ttk.Combobox(p, textvariable=self.v["work_width"], values=["640", "800", "960", "1280"],
                                          width=7), "Victus 1280 가능, 저사양 PC 960 이하")
+
+        def slow_row(p):
+            box = ttk.Frame(p)
+            for pct, text in ((75, "75%"), (50, "50% (기본)"), (25, "25%")):
+                ttk.Radiobutton(box, text=text, value=pct, variable=self.v["ctrl_slow_pct"]).pack(side="left", padx=(0, 8))
+            return box
+
+        self._row(f, 16, "Ctrl 정밀 이동 속도", slow_row, "ROI·켜짐 학습 중 Ctrl 누른 채 이동 시 감속")
         return f
 
     def _pair(self, parent, key1, r1, key2, r2):
@@ -398,6 +407,10 @@ class SettingsDialog(_Modal):
         rec["min_free_gb"] = max(0.0, self._get("min_free_gb", float, rec.get("min_free_gb", 5)))
         rec["dir"] = self.v["rec_dir"].get().strip()
         c["work_width"] = max(320, self._get("work_width", int, c.get("work_width", 960)))
+        pct = self._get("ctrl_slow_pct", int, 50)
+        if pct not in (25, 50, 75):
+            pct = 50
+        c["ui"] = dict(c.get("ui") or {}, ctrl_slow_pct=pct)
         self.result = c
         self.destroy()
 
