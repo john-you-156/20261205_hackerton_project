@@ -34,16 +34,16 @@ DARK = "#1f2430"
 SUB_BG = "#262d3d"
 BTN = {"bg": "#2f3646", "fg": "white", "activebackground": "#465066", "activeforeground": "white",
        "relief": "flat", "bd": 0, "padx": 10, "pady": 6, "cursor": "hand2"}
-SUB_BTN = dict(BTN, bg="#333c4f", activebackground="#4a5670", pady=5)
+SUB_BTN = dict(BTN, bg="#333c4f", activebackground="#4a5670", padx=8, pady=5)
 MENU_LABELS = {"roi": "감지·ROI", "screen": "화면", "manage": "경보·설정"}
-MODE_GROUP = {"rect": "roi", "free": "roi", "learn": "roi", "bright": "roi", "entry": "roi", "line": "roi",
-              "calib": "screen", "crop": "screen"}
+MODE_GROUP = {"auto": "roi", "rect": "roi", "free": "roi", "learn": "roi", "bright": "roi", "entry": "roi",
+              "line": "roi", "calib": "screen", "crop": "screen"}
 
 TWO_POINT = ("line", "rect", "pick", "entry", "crop", "bright")
 FREEHAND = ("free", "learn")
 
 ZOOM_HINT = "   |   🔍 Ctrl+휠(또는 휠): 확대·축소, Ctrl+이동: 정밀 감속, 오른쪽 끌기: 이동, 0 키: 원래 크기"
-LOUPE_MODES = ("learn", "pick", "rect", "free", "calib", "entry", "crop", "bright")  # 커서 옆 돋보기 창을 띄우는 설정
+LOUPE_MODES = ("auto", "learn", "pick", "rect", "free", "calib", "entry", "crop", "bright")  # 커서 옆 돋보기 창을 띄우는 설정
 LOUPE_PX = 180   # 돋보기 창 크기(화면 픽셀)
 LOUPE_MAG = 6    # 돋보기 배율(영상 1픽셀 → 6픽셀)
 LOUPE_HIDE_SCALE = 4.0  # 화면이 이미 이만큼 확대돼 있으면 돋보기 창은 숨김
@@ -51,6 +51,7 @@ MAX_ZOOM = 16.0
 
 HINTS = {
     "view": "ROI 오른쪽 클릭 → 설정/복사/이진화 모니터 · 빈 곳 오른쪽 클릭/Ctrl+V → 붙여넣기   |   Space: 알람 해제",
+    "auto": "자동 설정 (1번 클릭): 불이 켜진 전구 한가운데를 한 번만 클릭하세요! ROI + 이진화 켜짐/정상 학습을 한 번에 마칩니다 (Esc 취소)",
     "rect": "ROI 박스: 감지할 구역을 드래그해서 네모로 그리세요. Ctrl 누른 채 움직이면 천천히 정밀 이동! (Esc 취소)",
     "free": "자유 ROI (연필): 왼쪽 버튼을 누른 채 연필처럼 테두리를 따라 그리세요. Ctrl 누른 채 이동 = 정밀 감속 (Esc 취소)",
     "learn": "켜짐 학습 (이진화·연필): 켜진 불빛 테두리를 연필처럼 따라 그리면 이진화 기준값·면적이 자동 설정됩니다. Ctrl+이동 = 정밀 감속 (Esc 취소)",
@@ -204,22 +205,24 @@ class GateGuardApp:
             return f
 
         sub_roi = make_sub("roi")
+        self.btn_auto = button(sub_roi, "✨ 자동 설정", lambda: self.toggle_mode("auto"),
+                               style=SUB_BTN, pady=5, fg="#ffd84d")
         self.btn_rect = button(sub_roi, "■ ROI 박스", lambda: self.toggle_mode("rect"),
                                style=SUB_BTN, pady=5, fg="#ff8a8a")
         self.btn_free = button(sub_roi, "✎ 자유 ROI", lambda: self.toggle_mode("free"),
                                style=SUB_BTN, pady=5, fg="#ff8a8a")
         self.btn_learn = button(sub_roi, "◎ 켜짐 학습", lambda: self.toggle_mode("learn"),
                                 style=SUB_BTN, pady=5, fg="#9fe0ff")
-        button(sub_roi, "○ 정상 상태 학습", lambda: self.learn_off(None), style=SUB_BTN, pady=5, fg="#9fe0ff")
-        self.btn_bright = button(sub_roi, "□ 흰색 면적 박스", lambda: self.toggle_mode("bright"),
+        button(sub_roi, "○ 정상 학습", lambda: self.learn_off(None), style=SUB_BTN, pady=5, fg="#9fe0ff")
+        self.btn_bright = button(sub_roi, "□ 흰색 면적", lambda: self.toggle_mode("bright"),
                                  style=SUB_BTN, pady=5, fg="#d0f4ff")
-        self.btn_entry = button(sub_roi, "▣ 연속 입장 박스", lambda: self.toggle_mode("entry"),
+        self.btn_entry = button(sub_roi, "▣ 연속 입장", lambda: self.toggle_mode("entry"),
                                 style=SUB_BTN, pady=5, fg="#ffb86b")
         if self.lines_on:
-            self.btn_line = button(sub_roi, "━ 통과선(꼬리물기)", lambda: self.toggle_mode("line"),
+            self.btn_line = button(sub_roi, "━ 통과선", lambda: self.toggle_mode("line"),
                                    style=SUB_BTN, pady=5, fg="#ffd84d")
         divider(sub_roi, color="#44506a", pady=6)
-        button(sub_roi, "ROI 전체 삭제", self.clear_rois, style=SUB_BTN, pady=5, fg="#f0a8a8")
+        button(sub_roi, "전체 삭제", self.clear_rois, style=SUB_BTN, pady=5, fg="#f0a8a8")
 
         sub_screen = make_sub("screen")
         self.calib_btn = button(sub_screen, "⊞ 4점 화면 보정", self.start_calib, style=SUB_BTN, pady=5)
@@ -542,12 +545,13 @@ class GateGuardApp:
     def _refresh_mode_buttons(self):
         """지금 어떤 설정을 하는 중인지 해당 버튼을 노랗게 표시."""
         active = {"bg": "#f5c518", "fg": "black", "activebackground": "#ffd84d", "activeforeground": "black"}
-        normal_fg = {"rect": "#ff8a8a", "free": "#ff8a8a", "learn": "#9fe0ff", "calib": "white",
+        normal_fg = {"auto": "#ffd84d", "rect": "#ff8a8a", "free": "#ff8a8a", "learn": "#9fe0ff", "calib": "white",
                      "entry": "#ffb86b", "crop": "#ffd84d", "bright": "#d0f4ff", "line": "#ffd84d"}
-        buttons = {"rect": getattr(self, "btn_rect", None), "free": getattr(self, "btn_free", None),
-                   "learn": getattr(self, "btn_learn", None), "calib": getattr(self, "calib_btn", None),
-                   "entry": getattr(self, "btn_entry", None), "crop": getattr(self, "btn_crop", None),
-                   "bright": getattr(self, "btn_bright", None), "line": getattr(self, "btn_line", None)}
+        buttons = {"auto": getattr(self, "btn_auto", None), "rect": getattr(self, "btn_rect", None),
+                   "free": getattr(self, "btn_free", None), "learn": getattr(self, "btn_learn", None),
+                   "calib": getattr(self, "calib_btn", None), "entry": getattr(self, "btn_entry", None),
+                   "crop": getattr(self, "btn_crop", None), "bright": getattr(self, "btn_bright", None),
+                   "line": getattr(self, "btn_line", None)}
         for mode, btn in buttons.items():
             if btn is None:
                 continue
@@ -729,6 +733,9 @@ class GateGuardApp:
         self.mouse = (x, y)
         p = self._to_norm(x, y)
         if p is None or self.mode == "view":
+            return
+        if self.mode == "auto":
+            self._finish_auto_setup(p)
             return
         if self.mode in FREEHAND:
             self.draft = [p]
@@ -1094,6 +1101,60 @@ class GateGuardApp:
         if self.frozen:
             self.toggle_freeze()
 
+    def _finish_auto_setup(self, p):
+        """원클릭 전구 자동 설정: 켜진 전구 위를 한 번 클릭하면 ROI + 이진화 켜짐/정상 학습까지 자동 완성."""
+        clean = self._current_clean()
+        if clean is None:
+            return
+        src = self.monitor.source
+        off_finder = None
+        if src is not None and getattr(src, "is_file", False):
+            path = str(src.cfg.get("file", ""))
+            cur_t = float(getattr(src, "pos_sec", 0.0))
+            to_work = self.monitor._make_work
+
+            def off_finder(roi_rect, on_mask):
+                return learn.find_off_frame_in_video(path, cur_t, to_work, roi_rect, on_mask, clean)
+
+        zone, stats, err = learn.auto_setup_from_click(clean, p, off_finder=off_finder)
+        if zone is None:
+            messagebox.showinfo("자동 설정", err, parent=self.root)
+            return
+        if stats["auto_off"]:
+            off_txt = (f"· 정상(꺼짐) 자동 학습: 완료 ✓  "
+                       f"(평소 {stats['off_white']}px → 경보 기준 {stats['need']:.0f}px 이상)")
+        else:
+            off_txt = ("· 정상(꺼짐): 감시 중 자동 측정  "
+                       "(바로 고정하려면 불 꺼졌을 때 '○ 정상 학습' 클릭)")
+        msg = (f"✨ 전구 자동 설정 완료 (이진화)\n\n"
+               f"· 찾은 전구 크기: {stats['bulb_w']}×{stats['bulb_h']} px (맞춤 다각형 ROI {stats['points']}점)\n"
+               f"· 밝기 기준값: {stats['thr']} 이상 = 흰색\n"
+               f"· 켜짐 흰색 면적: {stats['on_white']} px\n"
+               f"{off_txt}\n\n이대로 추가할까요?")
+        if not messagebox.askyesno("✨ 자동 설정", msg, parent=self.root):
+            return
+        zid = self.config.next_id("zones")
+        zone["id"] = zid
+        zone["name"] = f"자동 ROI {zid}"
+        h, w = clean.shape[:2]
+        zx1, zy1, zx2, zy2 = self._zone_px_rect(zone, w, h)
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        if zx2 > zx1 and zy2 > zy1:
+            learn.save_png(os.path.join(learn.learn_dir(), f"zone{zid}_on_{stamp}.png"), clean[zy1:zy2, zx1:zx2])
+            if stats.get("off_bgr") is not None:
+                off_name = f"zone{zid}_off_{stamp}.png"
+                learn.save_png(os.path.join(learn.learn_dir(), off_name), stats["off_bgr"][zy1:zy2, zx1:zx2])
+                zone["learn"] = {"off": off_name}
+        self.config["zones"] = self.config["zones"] + [zone]
+        self.config.save()
+        self.monitor.rois_changed()
+        self._refresh_swatch()
+        extra = f", 경보 {stats['need']:.0f}px↑" if stats["need"] is not None else " (평소 자동 측정)"
+        self.log(f"✨ {zone['name']} 자동 설정 완료: 기준값 {stats['thr']}, 켜짐 {stats['on_white']}px{extra}")
+        self.cancel_draw()
+        if self.frozen:
+            self.toggle_freeze()
+
     def _finish_learn_free(self):
         """연필로 자유롭게 그린 켜짐 학습 영역에서 색·형태를 학습한다."""
         if len(self.draft) < 3 or not self.view:
@@ -1219,7 +1280,7 @@ class GateGuardApp:
         roi = None
         if zone_id is not None:
             zone = next((z for z in self.config["zones"] if z["id"] == zone_id), None)
-            if zone is None or zone.get("mode", "color") != "color":
+            if zone is None or zone.get("mode", "color") not in ("bright", "color"):
                 return
             x1, y1, x2, y2 = self._zone_px_rect(zone, *work_size)
             mx, my = max(6, (x2 - x1) // 2), max(6, (y2 - y1) // 2)  # 박스보다 조금 넓게 봄
@@ -1265,44 +1326,46 @@ class GateGuardApp:
         stamp = time.strftime("%Y%m%d_%H%M%S")
         plans, saved_all, notes = [], [], []
         next_id = self.config.next_id("zones")
-        color_zones = [z for z in self.config["zones"] if z.get("mode", "color") == "color"]
+        cand_zones = [z for z in self.config["zones"] if z.get("mode", "color") in ("bright", "color")]
         for i, (lamp, on, off) in enumerate(results):
             bx, by, bw, bh = lamp["bbox"]
             cx, cy = (bx + bw / 2) / work_size[0], (by + bh / 2) / work_size[1]
             target = None
             if zone_id is not None:
-                target = next((z for z in color_zones if z["id"] == zone_id), None)
+                target = next((z for z in cand_zones if z["id"] == zone_id), None)
             else:
-                for z in color_zones:
+                for z in cand_zones:
                     if cv2.pointPolygonTest(np.array(z["points"], np.float32), (float(cx), float(cy)), False) >= 0:
                         target = z
                         break
             created = target is None
             if created:
-                target = {"id": next_id, "name": f"빨간불 {next_id}", "mode": "color",
+                target = {"id": next_id, "name": f"자동 ROI {next_id}", "mode": "bright",
                           "points": segment_learn.box_points(lamp["bbox"], work_size)}
                 next_id += 1
             target = dict(target)
             settings, text = segment_learn.blink_settings(lamp)
             target.update(settings)
             try:
-                upd, saved, sample = segment_learn.learn_lamp(lamp, on, off, target, work_size, stamp=f"{stamp}_{i}")
+                upd, saved, st = segment_learn.learn_lamp_bright(lamp, on, off, target, work_size, stamp=f"{stamp}_{i}")
             except segment_learn.SegmentError as exc:
                 notes.append(f"■ {target['name']}: {exc}")
                 continue
             saved_all += saved
             target.update(upd)
             ver = segment_learn.verify(target, lamp, on, off, self.config["color"], self.config["detect"])
-            plans.append((target, created, text, sample, ver))
+            plans.append((target, created, text, st, ver))
             if zone_id is not None:
                 break  # 박스를 지정했으면 가장 뚜렷한 불빛 하나만
         if not plans:
             messagebox.showinfo("구간으로 점멸 학습", "\n".join(notes) or "학습하지 못했습니다.", parent=self.root)
             return
-        lines = [f"분석 구간: {a:.1f}~{b:.1f}초 ({b - a:.1f}초)", ""]
-        for target, created, text, sample, ver in plans:
-            lines.append(f"■ {target['name']}" + ("  (새 박스)" if created else "")
-                         + f" — 불빛 색: {learn.hue_name(sample['color']['hsv'])}")
+        lines = [f"분석 구간: {a:.1f}~{b:.1f}초 ({b - a:.1f}초)  [이진화 기준]", ""]
+        for target, created, text, st, ver in plans:
+            need_s = f" → 경보 {st['need']:.0f}px↑" if st.get("need") is not None else ""
+            off_s = f" / 평소 {st['off_white']}px" if st.get("off_white") is not None else ""
+            lines.append(f"■ {target['name']}" + ("  (새 ROI)" if created else "")
+                         + f" — 기준값 {st['thr']}, 켜짐 {st['on_white']}px{off_s}{need_s}")
             lines += ["   " + t for t in text.splitlines()]
             fired = (f"경보 남 ✓ (구간 {ver['fired_at'] - a:.1f}초 지점)" if ver["fired_at"] is not None
                      else "경보 안 남 ✗ (구간을 더 길게 골라 보세요)")
@@ -1311,7 +1374,7 @@ class GateGuardApp:
             lines.append(f"   확인: 켜진 장면 {lit_on} · 꺼진 장면 {lit_off} · 이 구간을 다시 돌리면 {fired}")
             lines.append("")
         lines += notes
-        lines.append("이대로 적용할까요? (켜짐 학습 1장 + 정상 상태 학습 + 감시 조건)")
+        lines.append("이대로 적용할까요? (이진화 켜짐/정상 학습 + 점멸 감시 조건)")
         if not messagebox.askyesno("구간으로 점멸 학습 — 결과", "\n".join(lines), parent=self.root):
             for path in saved_all:
                 try:
@@ -1501,6 +1564,7 @@ class GateGuardApp:
             menu.add_command(label="흰색 면적 설정… (밝기 기준값·평소·몇 배)", command=lambda: self.edit_bright(rid))
             menu.add_command(label="◎ 켜짐 학습 (이진화·연필)…" + ("  ✓" if item.get("bright_on_frac") is not None else ""),
                              command=lambda: self.start_learn(rid))
+            menu.add_command(label="영상 구간(A~B)으로 점멸 자동 학습…", command=lambda: self.learn_segment(rid))
             menu.add_command(label="○ 정상 상태 학습 (이진화 평소)" + ("  ✓" if item.get("bright_base_frac") is not None else ""),
                              command=lambda: self.learn_off(rid))
             menu.add_command(label="이름 변경…", command=lambda: self._rename(kind, rid))
@@ -2060,7 +2124,7 @@ class GateGuardApp:
         r = size / mag / 2.0
         m = np.float32([[mag, 0, -(fx - r) * mag + 0.5 * mag - 0.5], [0, mag, -(fy - r) * mag + 0.5 * mag - 0.5]])
         src = self._last_shown
-        if self.mode in ("learn", "pick", "rect", "free") and self._clean_like(src) is not None:
+        if self.mode in ("auto", "learn", "pick", "rect", "free") and self._clean_like(src) is not None:
             src = self._clean_like(src)  # 불빛을 가리는 글자·박스 없이
         img = cv2.warpAffine(src, m, (size, size), flags=cv2.INTER_NEAREST,
                              borderMode=cv2.BORDER_CONSTANT, borderValue=(40, 40, 40))

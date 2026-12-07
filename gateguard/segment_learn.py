@@ -17,7 +17,7 @@ import cv2
 import numpy as np
 
 from . import learn
-from .detector import ColorRule
+from .detector import BrightRule, ColorRule
 
 MAX_SEG_SEC = 20.0   # 이보다 긴 구간은 받지 않음(분석 시간)
 SAMPLE_FPS = 15.0    # 구간 안에서 초당 이만큼만 분석(점멸 0.1초 단위면 충분)
@@ -225,7 +225,9 @@ def _lamp_timing(x, m, u, amp, times, idxs):
 
     def lampness(hsv):
         red = 1.0 if (hsv[0] <= 12 or hsv[0] >= 168) and hsv[1] >= 80 else 0.0
-        return hsv[1] * hsv[2] / 255.0 / 255.0 + 0.3 * red
+        bright = (hsv[2] / 255.0) ** 2  # 하얗게 밝아지는 전구도 '켜짐'으로 판별
+        sat_val = (hsv[1] * hsv[2]) / (255.0 * 255.0)
+        return 0.65 * bright + 0.35 * sat_val + 0.35 * red
     on = high if lampness(c_hi) >= lampness(c_lo) else ~high
     runs = _runs(on, times)
     rises = [r[1] for r in runs if r[0] and r[3] > 0]
@@ -293,10 +295,11 @@ def box_points(bbox, work_size):
 def verify(zone, lamp, work_on, work_off, color_cfg, params):
     """학습한 박스로 켜짐·꺼짐 장면을 판정하고, 측정한 켜짐/꺼짐 순서로 경보가 나는지 시험."""
     h, w = work_on.shape[:2]
-    rule = ColorRule(zone, w, h, color_cfg, params)
+    cls = BrightRule if zone.get("mode") == "bright" else ColorRule
+    rule = cls(zone, w, h, color_cfg, params)
     lit_on = rule.measure(work_on)
     lit_off = rule.measure(work_off) if work_off is not None else False
-    rule = ColorRule(zone, w, h, color_cfg, params)
+    rule = cls(zone, w, h, color_cfg, params)
     fired = None
     for i, t in enumerate(lamp["times"]):
         lit = lamp["states"][i]
@@ -309,6 +312,65 @@ def verify(zone, lamp, work_on, work_off, color_cfg, params):
             fired = t
             break
     return {"lit_on": bool(lit_on), "lit_off": bool(lit_off), "fired_at": fired}
+
+
+def learn_lamp_bright(lamp, work_on, work_off, zone, work_size, stamp=None):
+    """구간 학습 결과를 이진화(mode='bright') 기준으로 학습.
+
+    반환: (zone 갱신 dict, 저장한 파일 목록, stats dict) 또는 SegmentError.
+    """
+    from . import geometry as geo
+
+    ww, wh = work_size
+    pts = np.round(geo.to_px(zone["points"], ww, wh)).astype(np.int32)
+    rx, ry, rw, rh = cv2.boundingRect(pts)
+    x1, y1, x2, y2 = max(0, rx), max(0, ry), min(ww, rx + rw), min(wh, ry + rh)
+    if x2 <= x1 or y2 <= y1:
+        raise SegmentError("ROI 영역이 올바르지 않습니다.")
+    roi_mask = geo.poly_mask(zone["points"], ww, wh)[y1:y2, x1:x2]
+    bx1, by1, bx2, by2 = lamp_region(lamp["bbox"], work_size, pad=1)
+    on_mask = np.zeros((wh, ww), np.uint8)
+    cv2.rectangle(on_mask, (bx1, by1), (bx2, by2), 255, -1)
+
+    z = dict(zone, mode="bright")
+    off_stats = None
+    if work_off is not None:
+        u_off, _ = learn.learn_bright_off(work_off, (x1, y1, x2, y2), roi_mask, z)
+        if u_off:
+            z.update(u_off)
+    u_on, on_stats, err = learn.learn_bright_on(work_on, (x1, y1, x2, y2), roi_mask, on_mask, z)
+    if u_on is None:
+        raise SegmentError(f"이진화 켜짐 학습 실패: {err}")
+    z.update(u_on)
+    if work_off is not None:
+        u_off2, off_stats = learn.learn_bright_off(work_off, (x1, y1, x2, y2), roi_mask, z)
+        if u_off2:
+            z.update(u_off2)
+
+    stamp = stamp or time.strftime("%Y%m%d_%H%M%S")
+    saved = []
+    lc = dict(z.get("learn") or {})
+    if work_off is not None:
+        name = f"zone{zone['id']}_off_{stamp}.png"
+        path = os.path.join(learn.learn_dir(), name)
+        if learn.save_png(path, work_off[y1:y2, x1:x2]):
+            saved.append(path)
+            lc["off"] = name
+    on_path = os.path.join(learn.learn_dir(), f"zone{zone['id']}_on_{stamp}.png")
+    if learn.save_png(on_path, work_on[y1:y2, x1:x2]):
+        saved.append(on_path)
+
+    upd = {k: z[k] for k in ("mode", "bright_thr", "bright_ratio", "bright_add", "bright_on_frac",
+                             "bright_on_val", "bright_on_med", "bright_on_p90", "bright_base_frac",
+                             "bright_off_p95") if k in z}
+    upd["learn"] = lc
+    stats = {
+        "thr": z["bright_thr"],
+        "on_white": on_stats["on_white"],
+        "off_white": off_stats["off_white"] if off_stats else None,
+        "need": off_stats["need"] if off_stats else None,
+    }
+    return upd, saved, stats
 
 
 def learn_lamp(lamp, work_on, work_off, zone, work_size, stamp=None):

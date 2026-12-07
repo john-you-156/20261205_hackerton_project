@@ -403,3 +403,194 @@ def learn_bright_off(work_bgr, roi_rect, roi_mask, zone=None):
         "need": need,
     }
     return upd, stats
+
+
+# ---------------------------------------------------------------------- 원클릭 전구 자동 설정
+def _local_bulb_component(gray, cx, cy, radius=32):
+    """클릭한 점 (cx, cy) 주변에서 가장 밝은 전구 덩어리 마스크와 bbox 를 찾는다."""
+    h, w = gray.shape[:2]
+    px1, py1 = max(0, cx - radius), max(0, cy - radius)
+    px2, py2 = min(w, cx + radius + 1), min(h, cy + radius + 1)
+    patch = gray[py1:py2, px1:px2]
+    if patch.size < 16:
+        return None, None, "클릭 위치가 화면 가장자리에 너무 가깝습니다."
+
+    # 클릭 지점 ±6px 안에서 가장 밝은 점으로 살짝 스냅(손이 약간 빗나가도 전구 중심을 잡음)
+    sr = 6
+    sx1, sy1 = max(px1, cx - sr), max(py1, cy - sr)
+    sx2, sy2 = min(px2, cx + sr + 1), min(py2, cy + sr + 1)
+    sub = gray[sy1:sy2, sx1:sx2]
+    _, max_val, _, max_loc = cv2.minMaxLoc(sub)
+    peak_x, peak_y = sx1 + max_loc[0], sy1 + max_loc[1]
+    peak_val = float(max_val)
+    bg_val = float(np.percentile(patch, 35))
+    if peak_val - bg_val < 18.0:
+        return None, None, "클릭한 위치 주변에서 밝은 전구 불빛을 찾지 못했습니다.\n불이 켜진 전구 한가운데를 클릭해 주세요."
+
+    otsu_t, _ = cv2.threshold(patch.reshape(-1, 1), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    blend = 0.40 * bg_val + 0.60 * peak_val
+    seg_t = max(bg_val + 12.0, min(peak_val - 5.0, 0.5 * float(otsu_t) + 0.5 * blend))
+
+    def extract(thr_val):
+        bw = (patch >= thr_val).astype(np.uint8) * 255
+        n, labels, stats, _c = cv2.connectedComponentsWithStats(bw, connectivity=8)
+        lab = int(labels[peak_y - py1, peak_x - px1])
+        if lab <= 0 or lab >= n:
+            return None, None, 0
+        comp = (labels == lab).astype(np.uint8) * 255
+        area = int(stats[lab, cv2.CC_STAT_AREA])
+        bx, by, cw, ch = (int(v) for v in stats[lab, :4])
+        return comp, (px1 + bx, py1 + by, cw, ch), area
+
+    comp, bbox, area = extract(seg_t)
+    # 덩어리가 패치 대부분을 차지하면(흰 벽 등) 기준을 더 높여 전구 코어만 추출
+    if comp is not None and area > patch.size * 0.55:
+        seg_t2 = 0.20 * bg_val + 0.80 * peak_val
+        comp2, bbox2, area2 = extract(seg_t2)
+        if comp2 is not None and 3 <= area2 <= patch.size * 0.60:
+            comp, bbox, area = comp2, bbox2, area2
+
+    full_on = np.zeros((h, w), np.uint8)
+    if comp is None or area < 3 or area > patch.size * 0.70:
+        # 예외 시 전구 중심 기준 7px 반지름 원으로 안전하게 생성
+        cv2.circle(full_on, (peak_x, peak_y), 7, 255, -1)
+        bbox = (max(0, peak_x - 7), max(0, peak_y - 7), 15, 15)
+    else:
+        full_on[py1:py2, px1:px2] = comp
+    return full_on, bbox, ""
+
+
+def find_off_frame_in_video(path, cur_t, to_work, roi_rect, on_mask, on_work, samples=16, span_sec=10.0):
+    """영상 파일에서 현재 시각 주변의 장면 중 전구가 가장 어두운(꺼진) 깨끗한 프레임을 찾는다.
+
+    주변 외곽 링이 켜짐 장면과 비슷한 프레임만 골라, 사람이 가려서 어두운 장면을 '꺼짐'으로 오인하지 않게 한다.
+    """
+    cap = cv2.VideoCapture(path)
+    if not cap.isOpened():
+        return None
+    try:
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+        if not (1.0 <= fps <= 240.0):
+            fps = 30.0
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        if total < 5:
+            return None
+        dur = total / fps
+        t_lo = max(0.0, float(cur_t) - span_sec)
+        t_hi = min(dur, float(cur_t) + span_sec)
+        if t_hi - t_lo < 2.0:
+            t_lo, t_hi = 0.0, dur
+        ts = np.linspace(t_lo, t_hi, max(6, int(samples)))
+        x1, y1, x2, y2 = roi_rect
+        on_gray = cv2.cvtColor(on_work[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
+        local_on = on_mask[y1:y2, x1:x2]
+        if cv2.countNonZero(local_on) < 3:
+            return None
+        on_mean = float(on_gray[local_on > 0].mean())
+
+        # 바깥 테두리 비교용(사람 가림 제외)
+        h, w = on_work.shape[:2]
+        pad = 12
+        rx1, ry1, rx2, ry2 = max(0, x1 - pad), max(0, y1 - pad), min(w, x2 + pad), min(h, y2 + pad)
+        ref_ring = cv2.cvtColor(on_work[ry1:ry2, rx1:rx2], cv2.COLOR_BGR2GRAY)
+        ring_m = np.ones_like(ref_ring, np.uint8)
+        ring_m[y1 - ry1:y2 - ry1, x1 - rx1:x2 - rx1] = 0
+        has_ring = cv2.countNonZero(ring_m) >= 10
+
+        best_frame = None
+        best_val = on_mean - 10.0  # 최소 10 이상 어두워진 장면만 '꺼짐' 후보
+        seen_idx = set()
+        for t in ts:
+            idx = int(round(t * fps))
+            idx = max(0, min(total - 1, idx))
+            if idx in seen_idx:
+                continue
+            seen_idx.add(idx)
+            cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+            ok, raw = cap.read()
+            if not ok or raw is None:
+                continue
+            work = to_work(raw)
+            if work is None or work.shape[:2] != (h, w):
+                continue
+            if has_ring:
+                cand_ring = cv2.cvtColor(work[ry1:ry2, rx1:rx2], cv2.COLOR_BGR2GRAY)
+                diff = float(cv2.absdiff(cand_ring, ref_ring)[ring_m > 0].mean())
+                if diff > 28.0:
+                    continue  # 주변에 사람이 지나가거나 화면이 가려진 프레임 제외
+            cand_gray = cv2.cvtColor(work[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
+            val = float(cand_gray[local_on > 0].mean())
+            if val < best_val:
+                best_val = val
+                best_frame = work
+        return best_frame
+    finally:
+        cap.release()
+
+
+def auto_setup_from_click(work_bgr, click_norm, off_bgr=None, off_finder=None):
+    """전구 한 번 클릭으로 다각형 ROI + 이진화 켜짐 학습 + (가능 시) 정상 상태 학습까지 한 번에 구성.
+
+    off_finder: (roi_rect, on_mask) -> off_bgr 또는 None (영상 파일일 때 꺼진 장면 자동 탐색 콜백).
+    반환: (zone_dict, stats_dict, err_msg)
+    """
+    h, w = work_bgr.shape[:2]
+    cx = int(min(w - 1, max(0, round(click_norm[0] * w))))
+    cy = int(min(h - 1, max(0, round(click_norm[1] * h))))
+    gray = cv2.cvtColor(work_bgr, cv2.COLOR_BGR2GRAY)
+    radius = max(24, min(48, int(round(min(w, h) * 0.06))))
+    on_mask, bbox, err = _local_bulb_component(gray, cx, cy, radius=radius)
+    if on_mask is None:
+        return None, None, err
+
+    bx, by, bw, bh = bbox
+    pad = max(4, min(10, int(round(max(bw, bh) * 0.30))))
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (pad * 2 + 1, pad * 2 + 1))
+    roi_full = cv2.dilate(on_mask, k)
+    cnts, _ = cv2.findContours(roi_full, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not cnts:
+        return None, None, "전구 윤곽선을 추출하지 못했습니다."
+    cnt = max(cnts, key=cv2.contourArea)
+    simp = cv2.approxPolyDP(cnt, 1.0, True).reshape(-1, 2)
+    if len(simp) < 3:
+        x1, y1, x2, y2 = max(0, bx - pad), max(0, by - pad), min(w, bx + bw + pad), min(h, by + bh + pad)
+        simp = np.array([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], dtype=np.int32)
+    norm_pts = [[min(1.0, max(0.0, round(float(px) / w, 4))),
+                 min(1.0, max(0.0, round(float(py) / h, 4)))] for px, py in simp]
+
+    rx, ry, rw, rh = cv2.boundingRect(simp.astype(np.int32))
+    roi_rect = (max(0, rx), max(0, ry), min(w, rx + rw), min(h, ry + rh))
+    roi_mask = np.zeros((h, w), np.uint8)
+    cv2.fillPoly(roi_mask, [simp.astype(np.int32)], 255)
+    local_roi = roi_mask[roi_rect[1]:roi_rect[3], roi_rect[0]:roi_rect[2]]
+
+    if off_bgr is None and off_finder is not None:
+        off_bgr = off_finder(roi_rect, on_mask)
+
+    zone = {"mode": "bright", "points": norm_pts, "light_mode": "any", "hold_sec": 0.3}
+    off_stats = None
+    if off_bgr is not None and off_bgr.shape[:2] == (h, w):
+        u_off, _ = learn_bright_off(off_bgr, roi_rect, local_roi, zone)
+        if u_off:
+            zone.update(u_off)
+    u_on, on_stats, err = learn_bright_on(work_bgr, roi_rect, local_roi, on_mask, zone)
+    if u_on is None:
+        return None, None, err
+    zone.update(u_on)
+    if off_bgr is not None and off_bgr.shape[:2] == (h, w):
+        u_off2, off_stats = learn_bright_off(off_bgr, roi_rect, local_roi, zone)
+        if u_off2:
+            zone.update(u_off2)
+
+    stats = {
+        "bulb_w": bw,
+        "bulb_h": bh,
+        "points": len(norm_pts),
+        "thr": zone["bright_thr"],
+        "on_white": on_stats["on_white"],
+        "off_white": off_stats["off_white"] if off_stats else None,
+        "need": off_stats["need"] if off_stats else None,
+        "auto_off": off_stats is not None,
+        "off_bgr": off_bgr,
+    }
+    return zone, stats, ""
