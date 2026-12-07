@@ -29,8 +29,13 @@ from .playbar import PlaybackBar
 from .telegram_dialog import TelegramDialog
 
 DARK = "#1f2430"
+SUB_BG = "#262d3d"
 BTN = {"bg": "#2f3646", "fg": "white", "activebackground": "#465066", "activeforeground": "white",
        "relief": "flat", "bd": 0, "padx": 10, "pady": 6, "cursor": "hand2"}
+SUB_BTN = dict(BTN, bg="#333c4f", activebackground="#4a5670", pady=5)
+MENU_LABELS = {"roi": "감지·ROI", "screen": "화면", "manage": "경보·설정"}
+MODE_GROUP = {"rect": "roi", "learn": "roi", "bright": "roi", "entry": "roi", "line": "roi",
+              "calib": "screen", "crop": "screen"}
 
 TWO_POINT = ("line", "rect", "learn", "pick", "entry", "crop", "bright")
 
@@ -126,6 +131,9 @@ class GateGuardApp:
         root.minsize(980, 600)
         root.configure(bg=DARK)
         self.lines_on = bool((config["features"] if "features" in config.data else {}).get("lines"))
+        self._open_menu = None
+        self._menu_btns = {}
+        self._sub_bars = {}
         self._build()
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         root.bind("<space>", lambda _e: self.ack_alarm())
@@ -146,40 +154,68 @@ class GateGuardApp:
     def _build(self):
         bar = tk.Frame(self.root, bg=DARK)
         bar.pack(side="top", fill="x")
+        self.bar = bar
 
-        def button(text, cmd, **kw):
-            opts = dict(BTN)
+        def button(parent, text, cmd, style=BTN, side="left", padx=3, pady=6, **kw):
+            opts = dict(style)
             opts.update(kw)
-            b = tk.Button(bar, text=text, command=cmd, **opts)
-            b.pack(side="left", padx=3, pady=6)
+            b = tk.Button(parent, text=text, command=cmd, **opts)
+            b.pack(side=side, padx=padx, pady=pady)
             return b
 
-        button("영상 소스", self.choose_source)
-        self.btn_arm = button("▶ 감시 시작", self.toggle_arm, bg="#16803c", activebackground="#1ea34d")
-        tk.Frame(bar, width=14, bg=DARK).pack(side="left")
-        self.calib_btn = tk.Menubutton(bar, text="화면 보정 ▾", **{k: v for k, v in BTN.items() if k != "cursor"})
-        calib_menu = tk.Menu(self.calib_btn, tearoff=0)
-        calib_menu.add_command(label="4점 보정 시작 (모니터/분할화면 모서리 지정)", command=self.start_calib)
-        calib_menu.add_command(label="보정 해제", command=self.clear_calib)
-        self.calib_btn.configure(menu=calib_menu)
-        self.calib_btn.pack(side="left", padx=3, pady=6)
-        self.btn_crop = button("⤢ 영상 확대", self.start_crop, fg="#ffd84d")
-        self.btn_rect = button("■ 빨간불 ROI 박스", lambda: self.toggle_mode("rect"), fg="#ff8a8a")
-        self.btn_learn = button("◎ 켜짐 학습", lambda: self.toggle_mode("learn"), fg="#9fe0ff")
-        button("○ 정상 상태 학습", lambda: self.learn_off(None), fg="#9fe0ff")
-        self.btn_bright = button("□ 흰색 면적 박스", lambda: self.toggle_mode("bright"), fg="#d0f4ff")
-        self.btn_entry = button("▣ 연속 입장 박스", lambda: self.toggle_mode("entry"), fg="#ffb86b")
+        def divider(parent, color="#3c465c", pady=7):
+            tk.Frame(parent, width=1, bg=color).pack(side="left", fill="y", padx=7, pady=pady)
+
+        # 항상 보이는 1번째 줄(핵심 조작 + 카테고리 토글 + 오른쪽 업데이트)
+        button(bar, "영상 소스", self.choose_source)
+        self.btn_arm = button(bar, "▶ 감시 시작", self.toggle_arm, bg="#16803c", activebackground="#1ea34d")
+        self.btn_freeze = button(bar, "⏸ 화면 정지", self.toggle_freeze)
+        divider(bar)
+        for key, label in MENU_LABELS.items():
+            self._menu_btns[key] = button(bar, f"{label} ▸", lambda k=key: self._toggle_menu(k), fg="#dce3f0")
+        self.btn_update = button(bar, "⟳ 업데이트", self.run_update, side="right", padx=(3, 6), fg="#9fe0ff")
+
+        # 2번째 줄(토글 시에만 드러나는 서브 메뉴 바)
+        self.sub_wrap = tk.Frame(self.root, bg=SUB_BG)
+        tk.Frame(self.sub_wrap, height=1, bg="#46587a").pack(side="top", fill="x")
+
+        def make_sub(key):
+            f = tk.Frame(self.sub_wrap, bg=SUB_BG)
+            self._sub_bars[key] = f
+            button(f, "✕ 접기", lambda: self._toggle_menu(None), style=SUB_BTN, side="right",
+                   padx=(3, 6), pady=5, bg=SUB_BG, fg="#9aa3b5", activebackground="#333c4f")
+            return f
+
+        sub_roi = make_sub("roi")
+        self.btn_rect = button(sub_roi, "■ 빨간불 ROI 박스", lambda: self.toggle_mode("rect"),
+                               style=SUB_BTN, pady=5, fg="#ff8a8a")
+        self.btn_learn = button(sub_roi, "◎ 켜짐 학습", lambda: self.toggle_mode("learn"),
+                                style=SUB_BTN, pady=5, fg="#9fe0ff")
+        button(sub_roi, "○ 정상 상태 학습", lambda: self.learn_off(None), style=SUB_BTN, pady=5, fg="#9fe0ff")
+        self.btn_bright = button(sub_roi, "□ 흰색 면적 박스", lambda: self.toggle_mode("bright"),
+                                 style=SUB_BTN, pady=5, fg="#d0f4ff")
+        self.btn_entry = button(sub_roi, "▣ 연속 입장 박스", lambda: self.toggle_mode("entry"),
+                                style=SUB_BTN, pady=5, fg="#ffb86b")
         if self.lines_on:
-            button("━ 통과선(꼬리물기)", lambda: self.set_mode("line"), fg="#ffd84d")
-        button("ROI 전체 삭제", self.clear_rois)
-        self.btn_freeze = button("⏸ 화면 정지", self.toggle_freeze)
-        tk.Frame(bar, width=14, bg=DARK).pack(side="left")
-        button("시험 경보", self.test_alarm)
-        button("경보 조건", self.open_rules, fg="#ffb3b3")
-        self.btn_phone = button("휴대폰 알림", self.open_telegram, fg="#b3ffb3")
-        button("설정", self.open_settings)
-        button("녹화 폴더", lambda: open_path(self.monitor.records_root()))
-        self.btn_update = button("⟳ 업데이트", self.run_update, fg="#9fe0ff")
+            self.btn_line = button(sub_roi, "━ 통과선(꼬리물기)", lambda: self.toggle_mode("line"),
+                                   style=SUB_BTN, pady=5, fg="#ffd84d")
+        divider(sub_roi, color="#44506a", pady=6)
+        button(sub_roi, "ROI 전체 삭제", self.clear_rois, style=SUB_BTN, pady=5, fg="#f0a8a8")
+
+        sub_screen = make_sub("screen")
+        self.calib_btn = button(sub_screen, "⊞ 4점 화면 보정", self.start_calib, style=SUB_BTN, pady=5)
+        button(sub_screen, "보정 해제", self.clear_calib, style=SUB_BTN, pady=5)
+        divider(sub_screen, color="#44506a", pady=6)
+        self.btn_crop = button(sub_screen, "⤢ 영상 확대", self.start_crop, style=SUB_BTN, pady=5, fg="#ffd84d")
+        button(sub_screen, "🔍 확대 초기화", self.reset_zoom, style=SUB_BTN, pady=5, fg="#c9d1e0")
+
+        sub_manage = make_sub("manage")
+        button(sub_manage, "시험 경보", self.test_alarm, style=SUB_BTN, pady=5)
+        button(sub_manage, "경보 조건", self.open_rules, style=SUB_BTN, pady=5, fg="#ffb3b3")
+        self.btn_phone = button(sub_manage, "휴대폰 알림", self.open_telegram, style=SUB_BTN, pady=5, fg="#b3ffb3")
+        divider(sub_manage, color="#44506a", pady=6)
+        button(sub_manage, "설정", self.open_settings, style=SUB_BTN, pady=5)
+        button(sub_manage, "녹화 폴더", lambda: open_path(self.monitor.records_root()), style=SUB_BTN, pady=5)
 
         main = tk.Frame(self.root, bg=DARK)
         main.pack(side="top", fill="both", expand=True)
@@ -388,14 +424,48 @@ class GateGuardApp:
         else:
             self.set_mode(mode)
 
+    def _toggle_menu(self, key):
+        """상단 메뉴 그룹을 토글(펼치기/접기)한다. 같은 버튼을 다시 누르면 접힌다."""
+        if key is None or self._open_menu == key:
+            self._open_menu = None
+            self.sub_wrap.pack_forget()
+        else:
+            for k, frame in self._sub_bars.items():
+                if k == key:
+                    frame.pack(side="top", fill="x")
+                else:
+                    frame.pack_forget()
+            self._open_menu = key
+            if self.sub_wrap.winfo_manager() != "pack":
+                self.sub_wrap.pack(side="top", fill="x", after=self.bar)
+        self._refresh_menu_buttons()
+
+    def _refresh_menu_buttons(self):
+        """열려 있는 메뉴 그룹과 설정 중인 모드가 속한 그룹을 상단 토글 버튼에 표시."""
+        active_group = MODE_GROUP.get(self.mode)
+        for key, btn in self._menu_btns.items():
+            label = MENU_LABELS[key]
+            opened = (self._open_menu == key)
+            arrow = "▾" if opened else "▸"
+            if active_group == key and not opened:
+                btn.configure(text=f"{label} (설정 중) {arrow}", bg="#f5c518", fg="black",
+                              activebackground="#ffd84d", activeforeground="black")
+            elif opened:
+                btn.configure(text=f"{label} {arrow}", bg="#3d5075", fg="white",
+                              activebackground="#4c6391", activeforeground="white")
+            else:
+                btn.configure(text=f"{label} {arrow}", bg=BTN["bg"], fg="#dce3f0",
+                              activebackground=BTN["activebackground"], activeforeground="white")
+
     def _refresh_mode_buttons(self):
         """지금 어떤 설정을 하는 중인지 해당 버튼을 노랗게 표시."""
         active = {"bg": "#f5c518", "fg": "black", "activebackground": "#ffd84d", "activeforeground": "black"}
         normal_fg = {"rect": "#ff8a8a", "learn": "#9fe0ff", "calib": "white", "entry": "#ffb86b", "crop": "#ffd84d",
-                     "bright": "#d0f4ff"}
+                     "bright": "#d0f4ff", "line": "#ffd84d"}
         buttons = {"rect": getattr(self, "btn_rect", None), "learn": getattr(self, "btn_learn", None),
                    "calib": getattr(self, "calib_btn", None), "entry": getattr(self, "btn_entry", None),
-                   "crop": getattr(self, "btn_crop", None), "bright": getattr(self, "btn_bright", None)}
+                   "crop": getattr(self, "btn_crop", None), "bright": getattr(self, "btn_bright", None),
+                   "line": getattr(self, "btn_line", None)}
         for mode, btn in buttons.items():
             if btn is None:
                 continue
@@ -403,11 +473,12 @@ class GateGuardApp:
                 btn.configure(**active)
                 btn.configure(text=btn.cget("text").split("  ")[0] + "  (설정 중)")
             else:
-                btn.configure(bg=BTN["bg"], fg=normal_fg[mode], activebackground=BTN["activebackground"],
+                btn.configure(bg=SUB_BTN["bg"], fg=normal_fg[mode], activebackground=SUB_BTN["activebackground"],
                               activeforeground="white")
                 btn.configure(text=(btn.cget("text") or "").split("  ")[0])
         if getattr(self, "btn_pick", None) is not None:
             self.btn_pick.configure(text="▶ 추출 중… (다시 누르면 취소)" if self.mode == "pick" else "색상 범위 추출")
+        self._refresh_menu_buttons()
 
     def cancel_draw(self):
         if self.mode == "calib":
@@ -429,6 +500,9 @@ class GateGuardApp:
         self._refresh_mode_buttons()
 
     def start_calib(self):
+        if self.mode == "calib":
+            self.cancel_draw()
+            return
         if self.frozen:
             self.toggle_freeze()
         if self.monitor.get_display()[0] is None:
