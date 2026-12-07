@@ -34,21 +34,22 @@ BTN = {"bg": "#2f3646", "fg": "white", "activebackground": "#465066", "activefor
        "relief": "flat", "bd": 0, "padx": 10, "pady": 6, "cursor": "hand2"}
 SUB_BTN = dict(BTN, bg="#333c4f", activebackground="#4a5670", pady=5)
 MENU_LABELS = {"roi": "감지·ROI", "screen": "화면", "manage": "경보·설정"}
-MODE_GROUP = {"rect": "roi", "learn": "roi", "bright": "roi", "entry": "roi", "line": "roi",
+MODE_GROUP = {"rect": "roi", "free": "roi", "learn": "roi", "bright": "roi", "entry": "roi", "line": "roi",
               "calib": "screen", "crop": "screen"}
 
 TWO_POINT = ("line", "rect", "learn", "pick", "entry", "crop", "bright")
 
-ZOOM_HINT = "   |   🔍 휠: 확대·축소, 오른쪽 버튼 끌기: 이동, 0 키: 원래 크기"
-LOUPE_MODES = ("learn", "pick", "rect", "calib", "entry", "crop", "bright")  # 커서 옆 돋보기 창을 띄우는 설정
+ZOOM_HINT = "   |   🔍 Ctrl+휠(또는 휠): 확대·축소, 오른쪽 버튼 끌기: 이동, 0 키: 원래 크기"
+LOUPE_MODES = ("learn", "pick", "rect", "free", "calib", "entry", "crop", "bright")  # 커서 옆 돋보기 창을 띄우는 설정
 LOUPE_PX = 180   # 돋보기 창 크기(화면 픽셀)
 LOUPE_MAG = 6    # 돋보기 배율(영상 1픽셀 → 6픽셀)
 LOUPE_HIDE_SCALE = 4.0  # 화면이 이미 이만큼 확대돼 있으면 돋보기 창은 숨김
-MAX_ZOOM = 8.0
+MAX_ZOOM = 16.0
 
 HINTS = {
     "view": "ROI 위에서 마우스 오른쪽 클릭 → 이름 변경 / 색상 추출 / 삭제   |   Space: 알람 해제",
-    "rect": "빨간불 ROI: 경고등(표시등)을 감싸도록 드래그해서 박스를 그리세요. 박스는 불빛에 딱 맞게 작게! (Esc 취소)",
+    "rect": "ROI 박스: 감지할 구역을 드래그해서 네모로 그리세요. 불빛에 딱 맞게 작게! (Esc 취소)",
+    "free": "자유 ROI (연필): 왼쪽 버튼을 누른 채 연필처럼 테두리를 따라 그리세요. 떼면 자동으로 닫힙니다 (Esc 취소)",
     "learn": "켜짐 학습: 경고등이 켜진 장면에서 불빛을 드래그로 조금 넉넉히 감싸세요. 순간이면 먼저 '화면 정지'. "
              "박스가 없으면 자동으로 만들어집니다 (Esc 취소)",
     "pick": "색상 범위 추출(학습 안 된 박스용 기본 색): 불빛 부분을 드래그로 감싸세요 (Esc 취소)",
@@ -139,6 +140,9 @@ class GateGuardApp:
         root.bind("<space>", lambda _e: self.ack_alarm())
         root.bind("<Escape>", lambda _e: self.cancel_draw())
         root.bind("<Key-0>", lambda _e: self.reset_zoom())
+        for seq in ("<MouseWheel>", "<Control-MouseWheel>", "<Button-4>", "<Button-5>",
+                    "<Control-Button-4>", "<Control-Button-5>"):
+            root.bind(seq, self.on_wheel)
         self.monitor.start()
         root.after(30, self._tick)
         root.after(400, self._blink)
@@ -187,7 +191,9 @@ class GateGuardApp:
             return f
 
         sub_roi = make_sub("roi")
-        self.btn_rect = button(sub_roi, "■ 빨간불 ROI 박스", lambda: self.toggle_mode("rect"),
+        self.btn_rect = button(sub_roi, "■ ROI 박스", lambda: self.toggle_mode("rect"),
+                               style=SUB_BTN, pady=5, fg="#ff8a8a")
+        self.btn_free = button(sub_roi, "✎ 자유 ROI", lambda: self.toggle_mode("free"),
                                style=SUB_BTN, pady=5, fg="#ff8a8a")
         self.btn_learn = button(sub_roi, "◎ 켜짐 학습", lambda: self.toggle_mode("learn"),
                                 style=SUB_BTN, pady=5, fg="#9fe0ff")
@@ -239,10 +245,7 @@ class GateGuardApp:
         c.bind("<ButtonRelease-1>", self.on_release)
         c.bind("<Motion>", self.on_motion)
         c.bind("<Leave>", lambda _e: self._hide_loupe())
-        # 확대(돋보기): 휠 = 확대·축소, 오른쪽/가운데 버튼 끌기 = 이동, 오른쪽 클릭(안 끌면) = ROI 메뉴
-        c.bind("<MouseWheel>", self.on_wheel)
-        c.bind("<Button-4>", self.on_wheel)
-        c.bind("<Button-5>", self.on_wheel)
+        # 확대(돋보기): Ctrl+휠(또는 휠) = 확대·축소(root 바인딩), 오른쪽/가운데 버튼 끌기 = 이동, 오른쪽 클릭(안 끌면) = ROI 메뉴
         for btn in ("2", "3"):
             c.bind(f"<Button-{btn}>", self.on_pan_start)
             c.bind(f"<B{btn}-Motion>", self.on_pan_move)
@@ -402,6 +405,13 @@ class GateGuardApp:
         self.log("설정 저장됨")
 
     # ------------------------------------------------------------------ ROI 그리기
+    def _mode_cursor(self):
+        if self.mode == "free":
+            return "pencil"
+        if self.mode in ("pick", "learn"):
+            return "tcross"
+        return "crosshair"
+
     def set_mode(self, mode):
         if self.monitor.get_display()[0] is None:
             messagebox.showinfo("ROI", "영상이 들어온 뒤에 그릴 수 있습니다.", parent=self.root)
@@ -409,8 +419,9 @@ class GateGuardApp:
         self.cancel_draw()
         self.mode = mode
         self.hint.configure(text=HINTS[mode], bg="#3b2f0b" if mode != "calib" else "#0b3b22")
-        self.canvas.configure(cursor="tcross" if mode in ("pick", "learn") else "crosshair",
+        self.canvas.configure(cursor=self._mode_cursor(),
                               highlightthickness=3, highlightbackground="#f5c518")
+        self.canvas.focus_set()
         self._refresh_mode_buttons()
         if self.zoom > 1.0:
             self._rerender()
@@ -460,12 +471,12 @@ class GateGuardApp:
     def _refresh_mode_buttons(self):
         """지금 어떤 설정을 하는 중인지 해당 버튼을 노랗게 표시."""
         active = {"bg": "#f5c518", "fg": "black", "activebackground": "#ffd84d", "activeforeground": "black"}
-        normal_fg = {"rect": "#ff8a8a", "learn": "#9fe0ff", "calib": "white", "entry": "#ffb86b", "crop": "#ffd84d",
-                     "bright": "#d0f4ff", "line": "#ffd84d"}
-        buttons = {"rect": getattr(self, "btn_rect", None), "learn": getattr(self, "btn_learn", None),
-                   "calib": getattr(self, "calib_btn", None), "entry": getattr(self, "btn_entry", None),
-                   "crop": getattr(self, "btn_crop", None), "bright": getattr(self, "btn_bright", None),
-                   "line": getattr(self, "btn_line", None)}
+        normal_fg = {"rect": "#ff8a8a", "free": "#ff8a8a", "learn": "#9fe0ff", "calib": "white",
+                     "entry": "#ffb86b", "crop": "#ffd84d", "bright": "#d0f4ff", "line": "#ffd84d"}
+        buttons = {"rect": getattr(self, "btn_rect", None), "free": getattr(self, "btn_free", None),
+                   "learn": getattr(self, "btn_learn", None), "calib": getattr(self, "calib_btn", None),
+                   "entry": getattr(self, "btn_entry", None), "crop": getattr(self, "btn_crop", None),
+                   "bright": getattr(self, "btn_bright", None), "line": getattr(self, "btn_line", None)}
         for mode, btn in buttons.items():
             if btn is None:
                 continue
@@ -618,7 +629,7 @@ class GateGuardApp:
     def clear_rois(self):
         if not (self.config["zones"] or self.config["lines"]):
             return
-        if messagebox.askyesno("ROI 삭제", "빨간불 박스·연속 입장 박스를 모두 지울까요?\n"
+        if messagebox.askyesno("ROI 삭제", "ROI 영역·연속 입장 박스를 모두 지울까요?\n"
                                "(이 ROI 를 쓰는 경보 규칙도 정리됩니다)",
                                parent=self.root):
             self.config["zones"] = []
@@ -645,7 +656,10 @@ class GateGuardApp:
         p = self._to_norm(e.x, e.y)
         if p is None or self.mode == "view":
             return
-        if self.mode in TWO_POINT:
+        if self.mode == "free":
+            self.draft = [p]
+            self.press_xy = (e.x, e.y)
+        elif self.mode in TWO_POINT:
             if not self.draft:
                 self.draft = [p]
                 self.press_xy = (e.x, e.y)
@@ -662,11 +676,32 @@ class GateGuardApp:
 
     def on_drag(self, e):
         self.mouse = (e.x, e.y)
-        if self.mode in TWO_POINT:
+        if self.mode == "free" and self.draft:
+            p = self._to_norm(e.x, e.y)
+            if p is not None and self.view:
+                lx, ly = self._to_canvas(self.draft[-1])
+                if (e.x - lx) ** 2 + (e.y - ly) ** 2 >= 9 and len(self.draft) < 2000:
+                    self.draft.append(p)
             self._redraw_draft()
-        self._update_loupe()
+        elif self.mode in TWO_POINT:
+            self._redraw_draft()
+        now = time.time()
+        if now - self._loupe_t >= 0.015:
+            self._loupe_t = now
+            self._update_loupe()
+        elif not getattr(self, "_loupe_pending", False):
+            self._loupe_pending = True
+            self.root.after(25, self._loupe_trailing)
 
     def on_release(self, e):
+        if self.mode == "free":
+            if self.draft:
+                p = self._to_norm(e.x, e.y)
+                if p is not None and p != self.draft[-1]:
+                    self.draft.append(p)
+                self._finish_free()
+            self.press_xy = None
+            return
         if self.mode not in TWO_POINT or len(self.draft) != 1 or self.press_xy is None:
             return
         if abs(e.x - self.press_xy[0]) + abs(e.y - self.press_xy[1]) > 15:
@@ -713,12 +748,44 @@ class GateGuardApp:
         x1, x2 = sorted((p1[0], p2[0]))
         y1, y2 = sorted((p1[1], p2[1]))
         zid = self.config.next_id("zones")
-        zone = {"id": zid, "name": f"빨간불 {zid}", "mode": "color",
+        zone = {"id": zid, "name": f"ROI {zid}", "mode": "color",
                 "points": [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]}
         self.config["zones"] = self.config["zones"] + [zone]
         self.config.save()
         self.monitor.rois_changed()
-        self.log(f"빨간불 ROI {zid} 추가 (현장 불빛 색은 '색상 추출'로 맞추세요)")
+        self.log(f"ROI {zid} 추가 (현장 불빛 색은 '켜짐 학습'·'색상 추출', 또는 오른쪽 클릭 → 흰색 면적으로 변경)")
+        self.cancel_draw()
+
+    def _finish_free(self):
+        """연필로 자유롭게 그린 테두리를 닫힌 다각형 ROI 로 저장한다."""
+        if len(self.draft) < 3 or not self.view:
+            self.draft = []
+            self.canvas.delete("draft")
+            return
+        cpts = [self._to_canvas(p) for p in self.draft]
+        xs, ys = [p[0] for p in cpts], [p[1] for p in cpts]
+        if max(xs) - min(xs) < 4 or max(ys) - min(ys) < 4:
+            self.draft = []
+            self.canvas.delete("draft")
+            return
+        size = self.monitor.work_size() or (int(self.view[3]), int(self.view[4]))
+        ww, wh = max(1, int(size[0])), max(1, int(size[1]))
+        pts_px = geo.to_px(self.draft, ww, wh).reshape(-1, 1, 2)
+        simp = cv2.approxPolyDP(pts_px, 1.0, True)
+        poly_px = simp.reshape(-1, 2) if len(simp) >= 3 else pts_px.reshape(-1, 2)
+        norm_pts = [[min(1.0, max(0.0, round(float(x) / ww, 4))),
+                     min(1.0, max(0.0, round(float(y) / wh, 4)))] for x, y in poly_px]
+        if len(norm_pts) < 3 or cv2.countNonZero(geo.poly_mask(norm_pts, ww, wh)) < 4:
+            self.draft = []
+            self.canvas.delete("draft")
+            self.log("자유 ROI 영역이 너무 작습니다. 조금 더 넓게 그려 주세요.", to_file=False)
+            return
+        zid = self.config.next_id("zones")
+        zone = {"id": zid, "name": f"ROI {zid}", "mode": "color", "points": norm_pts}
+        self.config["zones"] = self.config["zones"] + [zone]
+        self.config.save()
+        self.monitor.rois_changed()
+        self.log(f"ROI {zid} 추가 (자유 영역 {len(norm_pts)}점 — 오른쪽 클릭으로 흰색 면적·감시 조건 설정)")
         self.cancel_draw()
 
     def _finish_entry(self, p2):
@@ -1221,12 +1288,23 @@ class GateGuardApp:
         if not self.view or not self.draft:
             return
         pts = [self._to_canvas(p) for p in self.draft]
-        color = {"rect": "#ff4d4d", "line": "#ffd84d", "calib": "#33dd66", "learn": "#5ad1ff",
+        color = {"rect": "#ff4d4d", "free": "#ff4d4d", "line": "#ffd84d", "calib": "#33dd66", "learn": "#5ad1ff",
                  "pick": "#ffffff", "entry": "#ff9b3d", "crop": "#ffd84d", "bright": "#00dcff"}.get(self.mode, "white")
+        if self.mode == "free":
+            if len(pts) >= 2:
+                flat = [v for xy in pts for v in xy]
+                c.create_line(*flat, fill=color, width=2, tags="draft")
+                c.create_line(pts[-1][0], pts[-1][1], pts[0][0], pts[0][1],
+                              fill="#ff9999", width=1, dash=(4, 4), tags="draft")
+            x0, y0 = pts[0]
+            c.create_oval(x0 - 3, y0 - 3, x0 + 3, y0 + 3, fill="#ffd84d", outline="black", tags="draft")
+            c.tag_raise("loupe")
+            return
         if self.mode in ("rect", "learn", "pick", "entry", "crop", "bright"):
             if self.mouse:
                 (x1, y1), (x2, y2) = pts[0], self.mouse
                 c.create_rectangle(x1, y1, x2, y2, outline=color, width=2, dash=(6, 3), tags="draft")
+                c.tag_raise("loupe")
             return
         if self.mouse and self.mode in ("line", "calib"):
             pts_line = pts + [self.mouse]
@@ -1361,7 +1439,7 @@ class GateGuardApp:
 
     def open_rules(self):
         if not self.config["zones"]:
-            messagebox.showinfo("경보 조건", "먼저 빨간불 ROI 박스나 연속 입장 박스를 그려 주세요.", parent=self.root)
+            messagebox.showinfo("경보 조건", "먼저 ROI 박스나 연속 입장 박스를 그려 주세요.", parent=self.root)
             return
         snap = self.config.snapshot()
         if not self.lines_on:
@@ -1596,8 +1674,19 @@ class GateGuardApp:
             self._rerender()
 
     def on_wheel(self, e):
+        c = self.canvas
+        xr, yr = getattr(e, "x_root", None), getattr(e, "y_root", None)
+        if xr is not None and yr is not None:
+            if c.winfo_containing(xr, yr) is not c:
+                return
+            cx = xr - c.winfo_rootx()
+            cy = yr - c.winfo_rooty()
+        else:
+            cx, cy = e.x, e.y
+        self.mouse = (cx, cy)
         up = getattr(e, "delta", 0) > 0 or getattr(e, "num", 0) == 4
-        self.zoom_at(e.x, e.y, self.zoom * (1.25 if up else 0.8))
+        self.zoom_at(cx, cy, self.zoom * (1.25 if up else 0.8))
+        return "break"
 
     def on_pan_start(self, e):
         self._pan = {"x": e.x, "y": e.y, "c": self.zoom_c, "moved": False}
@@ -1617,7 +1706,7 @@ class GateGuardApp:
 
     def on_pan_end(self, e):
         pan, self._pan = self._pan, None
-        self.canvas.configure(cursor="tcross" if self.mode in ("pick", "learn") else "crosshair")
+        self.canvas.configure(cursor=self._mode_cursor())
         if pan and not pan["moved"] and getattr(e, "num", 3) != 2:
             self.on_right(e)  # 끌지 않은 오른쪽 클릭 = ROI 메뉴
 
@@ -1645,16 +1734,21 @@ class GateGuardApp:
         r = size / mag / 2.0
         m = np.float32([[mag, 0, -(fx - r) * mag + 0.5 * mag - 0.5], [0, mag, -(fy - r) * mag + 0.5 * mag - 0.5]])
         src = self._last_shown
-        if self.mode in ("learn", "pick", "rect") and self._clean_like(src) is not None:
+        if self.mode in ("learn", "pick", "rect", "free") and self._clean_like(src) is not None:
             src = self._clean_like(src)  # 불빛을 가리는 글자·박스 없이
         img = cv2.warpAffine(src, m, (size, size), flags=cv2.INTER_NEAREST,
                              borderMode=cv2.BORDER_CONSTANT, borderValue=(40, 40, 40))
         c0 = size // 2
-        for a, b in (((c0 - 14, c0), (c0 - 4, c0)), ((c0 + 4, c0), (c0 + 14, c0)),
-                     ((c0, c0 - 14), (c0, c0 - 4)), ((c0, c0 + 4), (c0, c0 + 14))):
-            cv2.line(img, a, b, (255, 255, 255), 3)
-            cv2.line(img, a, b, (0, 0, 0), 1)
-        if self.draft and self.mode in TWO_POINT:
+        for a, b in (((c0 - 14, c0), (c0 - 3, c0)), ((c0 + 3, c0), (c0 + 14, c0)),
+                     ((c0, c0 - 14), (c0, c0 - 3)), ((c0, c0 + 3), (c0, c0 + 14))):
+            cv2.line(img, a, b, (0, 0, 255), 2)  # 중앙 십자 커서(빨간색)
+        if self.draft and self.mode == "free":
+            lpts = np.array([[(p[0] * w - (fx - r)) * mag, (p[1] * h - (fy - r)) * mag]
+                             for p in self.draft], dtype=np.int32)
+            if len(lpts) >= 2:
+                cv2.polylines(img, [lpts], False, (255, 220, 60), 2, cv2.LINE_AA)
+            cv2.circle(img, (int(lpts[0][0]), int(lpts[0][1])), 3, (77, 216, 255), -1)
+        elif self.draft and self.mode in TWO_POINT:
             p1 = self.draft[0]
             ax, ay = (p1[0] * w - (fx - r)) * mag, (p1[1] * h - (fy - r)) * mag
             cv2.rectangle(img, (int(ax), int(ay)), (c0, c0), (255, 220, 60), 2)  # 그리는 박스(하늘색)
