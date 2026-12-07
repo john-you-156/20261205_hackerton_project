@@ -213,3 +213,193 @@ class LearnedShape:
             if s > best:
                 best, best_box = s, (bx, by, bw, bh)
         return best, best_box
+
+
+# ---------------------------------------------------------------------- 이진화 기준 학습 (켜짐 / 정상)
+def _bright_threshold_between(bg_hi, on_core_lo, on_core_med, on_p90):
+    """어두운 배경 상한(bg_hi)과 켜진 불빛 본체 밝기 사이의 최적 이진화 기준값(120~245).
+
+    오탐을 줄이기 위해 배경보다 불빛 쪽에 살짝 가까운 지점(배경 35% + 불빛 65%)을 택한다.
+    """
+    on_ref = 0.5 * (float(on_core_lo) + float(on_core_med))
+    raw = 0.35 * float(bg_hi) + 0.65 * on_ref
+    hi_cap = max(120.0, float(on_p90) - 5.0)
+    return int(min(245, max(120, round(min(raw, hi_cap)))))
+
+
+def _bright_alarm_params(off_px, on_px, cur_ratio=1.5):
+    """평소(off_px)와 켜짐(on_px) 흰색 면적의 중간 지점으로 경보 기준(ratio, add)을 계산."""
+    gap = float(on_px) - float(off_px)
+    if gap <= 2.0:
+        return round(max(1.2, float(cur_ratio)), 2), 3
+    target = float(off_px) + max(3.0, gap * 0.5)
+    add = max(3, int(round(target - float(off_px))))
+    if off_px >= 2.0:
+        ratio = round(max(1.2, min(5.0, target / float(off_px))), 2)
+    else:
+        ratio = 1.5
+    return ratio, add
+
+
+def learn_bright_on(work_bgr, roi_rect, roi_mask, on_mask, zone=None):
+    """이진화 기준 켜짐 학습: 사용자가 연필로 고른 켜진 불빛 영역(on_mask)으로
+    최적 밝기 기준값(bright_thr)과 켜짐 흰색 면적(bright_on_frac)을 계산한다.
+
+    반환: (updates_dict, stats_dict, err_msg)
+    """
+    from .detector import BRIGHT_DEFAULTS, auto_threshold, white_mask
+
+    zone = zone or {}
+    x1, y1, x2, y2 = roi_rect
+    if work_bgr is None or x2 <= x1 or y2 <= y1 or roi_mask is None or roi_mask.size == 0:
+        return None, None, "ROI 영역이 올바르지 않습니다."
+    roi_area = float(cv2.countNonZero(roi_mask))
+    if roi_area < 4:
+        return None, None, "ROI 영역이 너무 작습니다."
+
+    gray = cv2.cvtColor(work_bgr[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
+    local_on = on_mask[y1:y2, x1:x2] if on_mask is not None and on_mask.shape == work_bgr.shape[:2] else roi_mask
+    in_on = cv2.bitwise_and(local_on, roi_mask)
+    if cv2.countNonZero(in_on) < 3:
+        in_on = local_on if cv2.countNonZero(local_on) >= 3 else roi_mask
+    on_vals = gray[in_on > 0]
+    if on_vals.size < 3:
+        return None, None, "선택한 영역이 너무 작습니다. 불빛을 조금 더 넓게 그려 주세요."
+
+    # 연필로 그릴 때 살짝 딸려 들어온 어두운 테두리를 제외하고 밝은 상위 50% 를 불빛 본체로 계산
+    top_cut = float(np.percentile(on_vals, 50))
+    core = on_vals[on_vals >= top_cut]
+    if core.size < 3:
+        core = on_vals
+    on_core_lo = float(np.percentile(core, 25))
+    on_core_med = float(np.percentile(core, 50))
+    on_p90 = float(np.percentile(on_vals, 90))
+
+    # 배경 밝기 기준: 정상 상태 학습값이 있으면 최우선, 없으면 ROI 안 선택 밖 영역
+    bg_hi = None
+    if zone.get("bright_off_p95") is not None:
+        bg_hi = float(zone["bright_off_p95"])
+    else:
+        bg_mask = cv2.bitwise_and(roi_mask, cv2.bitwise_not(in_on))
+        if cv2.countNonZero(bg_mask) >= 6:
+            bg_hi = float(np.percentile(gray[bg_mask > 0], 95))
+
+    if bg_hi is not None and on_core_med > bg_hi + 8.0:
+        thr = _bright_threshold_between(bg_hi, on_core_lo, on_core_med, on_p90)
+    else:
+        thr = auto_threshold(work_bgr, roi_rect, in_on)
+        if on_p90 > 125:
+            thr = min(thr, int(round(on_p90 - 5)))
+        thr = int(min(245, max(120, thr)))
+
+    wmask = white_mask(work_bgr, roi_rect, roi_mask, thr)
+    on_white = int(cv2.countNonZero(wmask)) if wmask is not None else 0
+    if on_white < 2:
+        thr = int(min(245, max(120, round(on_core_med - 5))))
+        wmask = white_mask(work_bgr, roi_rect, roi_mask, thr)
+        on_white = int(cv2.countNonZero(wmask)) if wmask is not None else 0
+
+    on_frac = round(on_white / roi_area, 6)
+    base_frac = zone.get("bright_base_frac")
+    cur_ratio = float(zone.get("bright_ratio", BRIGHT_DEFAULTS["bright_ratio"]))
+    if base_frac is not None:
+        off_px = float(base_frac) * roi_area
+        ratio, add = _bright_alarm_params(off_px, on_white, cur_ratio)
+    else:
+        off_px = None
+        ratio = round(max(1.2, cur_ratio), 2)
+        add = max(3, int(round(on_white * 0.35)))
+
+    upd = {
+        "mode": "bright",
+        "bright_thr": thr,
+        "bright_on_frac": on_frac,
+        "bright_on_val": int(round(on_core_lo)),
+        "bright_on_med": int(round(on_core_med)),
+        "bright_on_p90": int(round(on_p90)),
+        "bright_ratio": ratio,
+        "bright_add": add,
+        "light_mode": zone.get("light_mode", "any"),
+        "hold_sec": float(zone.get("hold_sec", 0.3)),
+    }
+    stats = {
+        "thr": thr,
+        "on_white": on_white,
+        "roi_area": int(round(roi_area)),
+        "on_pct": on_white / roi_area,
+        "off_px": off_px,
+        "ratio": ratio,
+        "add": add,
+        "need": (max(off_px * ratio, off_px + add, 1.0) if off_px is not None else None),
+    }
+    return upd, stats, ""
+
+
+def learn_bright_off(work_bgr, roi_rect, roi_mask, zone=None):
+    """이진화 기준 정상(꺼짐) 상태 학습: 평소 화면의 배경 밝기와 평소 흰색 면적(bright_base_frac)을 저장하고,
+    켜짐 학습 정보가 있으면 둘 사이의 최적 밝기 기준값과 경보 기준을 자동 계산한다.
+
+    반환: (updates_dict, stats_dict)
+    """
+    from .detector import BRIGHT_DEFAULTS, auto_threshold, white_mask
+
+    zone = zone or {}
+    x1, y1, x2, y2 = roi_rect
+    if work_bgr is None or x2 <= x1 or y2 <= y1 or roi_mask is None or roi_mask.size == 0:
+        return None, None
+    roi_area = float(cv2.countNonZero(roi_mask))
+    if roi_area < 4:
+        return None, None
+
+    gray = cv2.cvtColor(work_bgr[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
+    off_vals = gray[roi_mask > 0]
+    if off_vals.size < 3:
+        return None, None
+    off_p95 = float(np.percentile(off_vals, 95))
+    off_p98 = float(np.percentile(off_vals, 98))
+
+    if zone.get("bright_on_val") is not None and zone.get("bright_on_med") is not None:
+        on_p25 = float(zone["bright_on_val"])
+        on_p50 = float(zone["bright_on_med"])
+        on_p90 = float(zone.get("bright_on_p90", on_p50))
+        if on_p50 > off_p95 + 8.0:
+            thr = _bright_threshold_between(off_p95, on_p25, on_p50, on_p90)
+        else:
+            thr = int(zone.get("bright_thr", BRIGHT_DEFAULTS["bright_thr"]))
+    elif zone.get("bright_thr") is not None:
+        thr = int(zone["bright_thr"])
+    else:
+        thr = int(min(240, max(140, round(max(auto_threshold(work_bgr, roi_rect, roi_mask), off_p98 + 12.0)))))
+
+    wmask = white_mask(work_bgr, roi_rect, roi_mask, thr)
+    off_white = int(cv2.countNonZero(wmask)) if wmask is not None else 0
+    base_frac = round(off_white / roi_area, 6)
+
+    upd = {
+        "mode": "bright",
+        "bright_thr": thr,
+        "bright_base_frac": base_frac,
+        "bright_off_p95": int(round(off_p95)),
+        "light_mode": zone.get("light_mode", "any"),
+        "hold_sec": float(zone.get("hold_sec", 0.3)),
+    }
+    cur_ratio = float(zone.get("bright_ratio", BRIGHT_DEFAULTS["bright_ratio"]))
+    cur_add = int(zone.get("bright_add", BRIGHT_DEFAULTS["bright_add"]))
+    if zone.get("bright_on_frac") is not None:
+        on_px = float(zone["bright_on_frac"]) * roi_area
+        ratio, add = _bright_alarm_params(off_white, on_px, cur_ratio)
+        upd["bright_ratio"] = ratio
+        upd["bright_add"] = add
+    else:
+        ratio, add = cur_ratio, cur_add
+        upd.setdefault("bright_ratio", ratio)
+        upd.setdefault("bright_add", add)
+
+    need = max(off_white * ratio, off_white + add, 1.0)
+    stats = {
+        "thr": thr,
+        "off_white": off_white,
+        "roi_area": int(round(roi_area)),
+        "need": need,
+    }
+    return upd, stats

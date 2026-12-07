@@ -53,7 +53,7 @@ HINTS = {
     "view": "ROI 오른쪽 클릭 → 설정/복사/이진화 모니터 · 빈 곳 오른쪽 클릭/Ctrl+V → 붙여넣기   |   Space: 알람 해제",
     "rect": "ROI 박스: 감지할 구역을 드래그해서 네모로 그리세요. Ctrl 누른 채 움직이면 천천히 정밀 이동! (Esc 취소)",
     "free": "자유 ROI (연필): 왼쪽 버튼을 누른 채 연필처럼 테두리를 따라 그리세요. Ctrl 누른 채 이동 = 정밀 감속 (Esc 취소)",
-    "learn": "켜짐 학습 (연필): 켜진 불빛 테두리를 연필처럼 따라 그리세요. Ctrl 누른 채 이동 = 정밀 감속 · 순간이면 먼저 '화면 정지' (Esc 취소)",
+    "learn": "켜짐 학습 (이진화·연필): 켜진 불빛 테두리를 연필처럼 따라 그리면 이진화 기준값·면적이 자동 설정됩니다. Ctrl+이동 = 정밀 감속 (Esc 취소)",
     "pick": "색상 범위 추출(학습 안 된 박스용 기본 색): 불빛 부분을 드래그로 감싸세요 (Esc 취소)",
     "entry": "연속 입장 박스: 게이트 통로(사람이 지나가는 길)를 덮도록 드래그하세요. 통로 하나에 박스 하나. "
              "다 그리면 지나가는 방향(양방향/한 방향)을 고릅니다 (Esc 취소)",
@@ -1015,11 +1015,11 @@ class GateGuardApp:
     def _refresh_swatch(self):
         hsv = self._target_hsv()
         self.swatch.configure(bg=hsv_to_hex(hsv))
-        zones = [z for z in self.config["zones"] if z.get("mode", "color") == "color"]
-        learned = sum(1 for z in zones if (z.get("learn") or {}).get("on"))
-        offs = sum(1 for z in zones if (z.get("learn") or {}).get("off"))
+        zones = [z for z in self.config["zones"] if z.get("mode", "color") in ("bright", "color")]
+        learned = sum(1 for z in zones if z.get("bright_on_frac") is not None or (z.get("learn") or {}).get("on"))
+        offs = sum(1 for z in zones if z.get("bright_base_frac") is not None or (z.get("learn") or {}).get("off"))
         text = f"{learn.hue_name(hsv)}  H {hsv[0]} S {hsv[1]} V {hsv[2]}"
-        text += f"\n학습: 켜짐 {learned}/{len(zones)}박스, 정상 {offs}/{len(zones)}박스"
+        text += f"\n이진화·학습: 켜짐 {learned}/{len(zones)}박스, 정상 {offs}/{len(zones)}박스"
         self.lbl_color.configure(text=text)
 
     def start_pick(self):
@@ -1131,11 +1131,11 @@ class GateGuardApp:
         self._apply_learn_region(clean, self._norm_rect(self.draft[0], p2), poly_mask=None)
 
     def _apply_learn_region(self, clean, norm_box, poly_mask=None):
+        """켜짐 학습(이진화 기준): 연필로 고른 켜진 불빛 영역으로 이진화 밝기 기준값·켜짐 면적을 자동 설정."""
         h, w = clean.shape[:2]
         nx1, ny1, nx2, ny2 = norm_box
-        region = (nx1 * w, ny1 * h, nx2 * w, ny2 * h)
         cx, cy = (nx1 + nx2) / 2, (ny1 + ny2) / 2
-        zones = [z for z in self.config["zones"] if z.get("mode", "color") == "color"]
+        zones = [z for z in self.config["zones"] if z.get("mode", "color") in ("bright", "color")]
         zone = None
         if self.learn_target is not None:
             zone = next((z for z in zones if z["id"] == self.learn_target), None)
@@ -1147,59 +1147,55 @@ class GateGuardApp:
                     break
         created = False
         if zone is None:
-            # 박스가 없으면 불빛 주변으로 넉넉하게 새로 만든다
-            pad_x = max(nx2 - nx1, 16 / w)
-            pad_y = max(ny2 - ny1, 16 / h)
+            pad_x = max((nx2 - nx1) * 0.5, 10 / w)
+            pad_y = max((ny2 - ny1) * 0.5, 10 / h)
             bx1, by1 = max(0.0, nx1 - pad_x), max(0.0, ny1 - pad_y)
             bx2, by2 = min(1.0, nx2 + pad_x), min(1.0, ny2 + pad_y)
             zid = self.config.next_id("zones")
-            zone = {"id": zid, "name": f"ROI {zid}", "mode": "color",
+            zone = {"id": zid, "name": f"ROI {zid}", "mode": "bright",
                     "points": [[round(bx1, 4), round(by1, 4)], [round(bx2, 4), round(by1, 4)],
                                [round(bx2, 4), round(by2, 4)], [round(bx1, 4), round(by2, 4)]]}
             self.config["zones"] = self.config["zones"] + [zone]
             created = True
         zx1, zy1, zx2, zy2 = self._zone_px_rect(zone, w, h)
-        off_full = None
-        off_name = (zone.get("learn") or {}).get("off")
-        if off_name:
-            off_img = learn.load_png(os.path.join(learn.learn_dir(), off_name))
-            if off_img is not None and zx2 > zx1 and zy2 > zy1:
-                off_full = clean.copy()
-                off_full[zy1:zy2, zx1:zx2] = cv2.resize(off_img, (zx2 - zx1, zy2 - zy1))
-        sample, err = learn.learn_on(clean, region, off_full, poly_mask=poly_mask)
-        if sample is None:
+        roi_mask = geo.poly_mask(zone["points"], w, h)[zy1:zy2, zx1:zx2]
+        if poly_mask is None:
+            poly_mask = np.zeros((h, w), np.uint8)
+            cv2.rectangle(poly_mask, (int(nx1 * w), int(ny1 * h)), (int(nx2 * w), int(ny2 * h)), 255, -1)
+        upd, stats, err = learn.learn_bright_on(clean, (zx1, zy1, zx2, zy2), roi_mask, poly_mask, zone)
+        if upd is None:
             if created:
                 self.config["zones"] = [z for z in self.config["zones"] if z["id"] != zone["id"]]
             self.draft = []
             self.canvas.delete("draft")
-            messagebox.showinfo("켜짐 학습", err, parent=self.root)
+            messagebox.showinfo("켜짐 학습 (이진화)", err, parent=self.root)
             return
-        stamp = time.strftime("%Y%m%d_%H%M%S")
-        sh = sample["shape"]
-        info = (f"{zone['name']} 켜짐 학습: {learn.hue_name(sample['color']['hsv'])} "
-                f"(H {sample['color']['hsv'][0]}±{sample['color']['tol'][0]}), "
-                f"불빛 {sh['w'] * w:.0f}x{sh['h'] * h:.0f}px")
-        if not messagebox.askyesno("켜짐 학습", f"{info}\n\n찾은 불빛 색이 실제 경고등 색과 맞나요?\n"
-                                   "(아니오: 저장하지 않음 → 불이 켜진 장면에서 다시 그려 주세요)", parent=self.root):
+        if stats["off_px"] is not None:
+            off_line = (f"· 평소(꺼짐): {stats['off_px']:.0f}px → 경보 기준 {stats['need']:.0f}px 이상 "
+                        f"({stats['ratio']:g}배 / +{stats['add']}px)")
+        else:
+            off_line = "· 평소(꺼짐): 미학습 (불 꺼진 장면에서 '○ 정상 상태 학습'을 눌러 주세요)"
+        detail = (f"{zone['name']} 켜짐 학습 (이진화)\n\n"
+                  f"· 밝기 기준값: {stats['thr']} 이상 = 흰색\n"
+                  f"· 켜짐 흰색 면적: {stats['on_white']}px (ROI의 {stats['on_pct']:.1%})\n"
+                  f"{off_line}\n\n이대로 적용할까요?")
+        if not messagebox.askyesno("켜짐 학습 (이진화)", detail, parent=self.root):
             if created:
                 self.config["zones"] = [z for z in self.config["zones"] if z["id"] != zone["id"]]
             self.cancel_draw()
             return
 
+        stamp = time.strftime("%Y%m%d_%H%M%S")
         learn.save_png(os.path.join(learn.learn_dir(), f"zone{zone['id']}_on_{stamp}.png"), clean[zy1:zy2, zx1:zx2])
-
-        def add(it):
-            lc = dict(it.get("learn") or {})
-            lc["on"] = (list(lc.get("on") or []) + [sample])[-learn.MAX_ON_SAMPLES:]
-            it["learn"] = lc
-
-        self._update_item("zones", zone["id"], add)
-        self.log(info + (" (ROI 자동 생성)" if created else ""))
+        self._update_item("zones", zone["id"], lambda it: it.update(upd))
+        self.log(f"{zone['name']} 켜짐 학습(이진화): 기준값 {stats['thr']}, 켜짐 흰색 {stats['on_white']}px"
+                 + (f", 경보 {stats['need']:.0f}px↑" if stats["need"] is not None else "")
+                 + (" (ROI 자동 생성)" if created else ""))
         self.cancel_draw()
         if self.frozen:
             self.toggle_freeze()
-        if not off_name:
-            self.log("팁: 경고등이 꺼진 평소 화면에서 '정상 상태 학습'도 해 두면 오경보가 줄어듭니다.")
+        if stats["off_px"] is None:
+            self.log("팁: 불이 꺼진 평소 장면에서 '○ 정상 상태 학습'을 누르면 경보 기준이 자동으로 맞춰집니다.")
 
     # ------------------------------------------------------------------ 영상 구간으로 점멸 자동 학습
     def learn_segment(self, zone_id=None):
@@ -1339,33 +1335,42 @@ class GateGuardApp:
             self.log(f"구간 학습 적용: {target['name']}{new} — {text.splitlines()[-1].strip('→ ')}")
 
     def learn_off(self, zone_id=None):
-        """정상(꺼짐) 상태 학습: 지금 화면을 박스별 평소 모습으로 저장."""
+        """정상(꺼짐) 상태 학습(이진화 기준): 지금 화면을 ROI 별 평소 흰색 면적·배경 밝기로 저장."""
         clean = self._current_clean()
         if clean is None:
             return
-        zones = [z for z in self.config["zones"] if z.get("mode", "color") == "color"
+        zones = [z for z in self.config["zones"] if z.get("mode", "color") in ("bright", "color")
                  and (zone_id is None or z["id"] == zone_id)]
         if not zones:
-            messagebox.showinfo("정상 상태 학습", "먼저 빨간불 ROI 박스를 그리거나 '켜짐 학습'을 하세요.", parent=self.root)
+            messagebox.showinfo("정상 상태 학습", "먼저 ROI 박스나 자유 ROI 를 그리세요.", parent=self.root)
             return
-        target = "모든 박스" if zone_id is None else zones[0]["name"]
+        target = "모든 ROI" if zone_id is None else zones[0]["name"]
         if not messagebox.askyesno(
-                "정상 상태 학습", f"지금 화면을 {target}의 '평소(꺼짐)' 모습으로 기억합니다.\n\n"
-                "경고등이 모두 꺼져 있고, 사람이 박스를 가리지 않은 장면인가요?", parent=self.root):
+                "정상 상태 학습 (이진화)", f"지금 화면을 {target}의 '평소(꺼짐)' 이진화 기준으로 기억합니다.\n\n"
+                "경고등이 꺼져 있고, 사람이 ROI 를 가리지 않은 장면인가요?", parent=self.root):
             return
         h, w = clean.shape[:2]
+        summary = []
         for z in zones:
             x1, y1, x2, y2 = self._zone_px_rect(z, w, h)
             if x2 <= x1 or y2 <= y1:
                 continue
+            roi_mask = geo.poly_mask(z["points"], w, h)[y1:y2, x1:x2]
+            upd, stats = learn.learn_bright_off(clean, (x1, y1, x2, y2), roi_mask, z)
+            if upd is None:
+                continue
             name = f"zone{z['id']}_off.png"
             learn.save_png(os.path.join(learn.learn_dir(), name), clean[y1:y2, x1:x2])
-            self._update_item("zones", z["id"], lambda it, n=name: it.update(learn={**(it.get("learn") or {}), "off": n}),
-                              notify=False)
+            self._update_item(
+                "zones", z["id"],
+                lambda it, u=upd, n=name: (it.update(u), it.update(learn={**(it.get("learn") or {}), "off": n})),
+                notify=False,
+            )
+            summary.append(f"{z['name']}(기준값 {stats['thr']}, 평소 {stats['off_white']}px → 경보 {stats['need']:.0f}px↑)")
         self.config.save()
         self.monitor.rois_changed()
         self._refresh_swatch()
-        self.log(f"정상 상태 학습 완료: {len(zones)}개 박스")
+        self.log("정상 상태 학습(이진화) 완료: " + (", ".join(summary) if summary else f"{len(zones)}개"))
         if self.frozen:
             self.toggle_freeze()
 
@@ -1484,16 +1489,22 @@ class GateGuardApp:
                 cname = self._roi_clip.get("name", "ROI")
                 menu.add_command(label=f"📋 여기에 붙여넣기 ({cname})",
                                  command=lambda pt=click_pt: self.paste_roi(pt))
-                if allow_learn_paste and ((self._roi_clip.get("learn") or {}).get("on")):
-                    menu.add_command(label=f"◎ '{cname}'의 켜짐 학습만 이 ROI에 붙여넣기",
+                has_learn = (self._roi_clip.get("bright_thr") is not None
+                             or self._roi_clip.get("bright_on_frac") is not None
+                             or bool((self._roi_clip.get("learn") or {}).get("on")))
+                if allow_learn_paste and has_learn:
+                    menu.add_command(label=f"◎ '{cname}'의 학습값만 이 ROI에 붙여넣기",
                                      command=lambda: self.paste_learn_to(rid))
 
         if kind == "zones" and item.get("mode") == "bright":
             menu.add_command(label="📊 이진화 상태 모니터 창 열기", command=lambda: self.open_binary_monitor(rid))
             menu.add_command(label="흰색 면적 설정… (밝기 기준값·평소·몇 배)", command=lambda: self.edit_bright(rid))
-            menu.add_command(label="지금 장면을 평소로 학습 (불 꺼졌을 때)", command=lambda: self.relearn_bright(rid))
+            menu.add_command(label="◎ 켜짐 학습 (이진화·연필)…" + ("  ✓" if item.get("bright_on_frac") is not None else ""),
+                             command=lambda: self.start_learn(rid))
+            menu.add_command(label="○ 정상 상태 학습 (이진화 평소)" + ("  ✓" if item.get("bright_base_frac") is not None else ""),
+                             command=lambda: self.learn_off(rid))
             menu.add_command(label="이름 변경…", command=lambda: self._rename(kind, rid))
-            add_clip_items(allow_learn_paste=False)
+            add_clip_items(allow_learn_paste=True)
             menu.add_separator()
             menu.add_command(label="빨간불(색상) 감지로 되돌리기", command=lambda: self._set_zone_mode(rid, "color"))
             menu.add_command(label="삭제", command=lambda: self._delete(kind, rid))
@@ -1529,10 +1540,10 @@ class GateGuardApp:
             menu.add_command(label="감지 방식: 흰색 면적(밝기 이진화)로 바꾸기…", command=lambda: self.to_bright(rid))
             menu.add_separator()
             lc = item.get("learn") or {}
-            menu.add_command(label=f"켜짐 학습 (연필 그리기)…   현재 {len(lc.get('on') or [])}개",
+            menu.add_command(label="◎ 켜짐 학습 (이진화·연필)…",
                              command=lambda: self.start_learn(rid))
             menu.add_command(label="영상 구간(A~B)으로 점멸 자동 학습…", command=lambda: self.learn_segment(rid))
-            menu.add_command(label="정상(꺼짐) 상태 학습" + ("  ✓" if lc.get("off") else ""),
+            menu.add_command(label="○ 정상 상태 학습 (이진화 평소)" + ("  ✓" if lc.get("off") else ""),
                              command=lambda: self.learn_off(rid))
             if lc:
                 menu.add_command(label="학습 초기화", command=lambda: self.reset_learning(rid))
@@ -1603,7 +1614,12 @@ class GateGuardApp:
             return
         self._roi_clip = copy.deepcopy(zone)
         n_on = len(((zone.get("learn") or {}).get("on")) or [])
-        extra = f" · 켜짐 학습 {n_on}개 포함" if n_on else ""
+        if zone.get("mode") == "bright" or zone.get("bright_on_frac") is not None:
+            extra = f" · 이진화 기준값 {zone.get('bright_thr', '-')} 포함"
+        elif n_on:
+            extra = f" · 켜짐 학습 {n_on}개 포함"
+        else:
+            extra = ""
         self.log(f"ROI 복사됨: {zone.get('name', f'ROI {rid}')}{extra} "
                  "(붙여넣을 곳에서 오른쪽 클릭 → 여기에 붙여넣기, 또는 Ctrl+V)")
 
@@ -1632,11 +1648,24 @@ class GateGuardApp:
     def paste_learn_to(self, rid):
         if self._roi_clip is None:
             return
-        src_on = ((self._roi_clip.get("learn") or {}).get("on")) or []
         target = next((z for z in self.config["zones"] if z["id"] == rid), None)
-        if not src_on or target is None or target.get("mode", "color") != "color":
+        if target is None or target.get("mode", "color") not in ("bright", "color"):
             return
-        sx, sy = self._zone_center(self._roi_clip["points"])
+        src = self._roi_clip
+        if src.get("mode") == "bright" or src.get("bright_on_frac") is not None:
+            keys = ("mode", "bright_thr", "bright_ratio", "bright_add", "bright_on_frac", "bright_on_val",
+                    "bright_on_med", "bright_on_p90", "light_mode", "hold_sec", "blink_count", "blink_window",
+                    "occlude_pct")
+            upd = {k: copy.deepcopy(src[k]) for k in keys if k in src}
+            upd["mode"] = "bright"
+            self._update_item("zones", rid, lambda it: it.update(upd))
+            self.log(f"{target.get('name', f'ROI {rid}')}: 이진화 학습값 붙여넣기 완료 "
+                     "(새 위치에서 '○ 정상 상태 학습'을 한 번 눌러 주세요)")
+            return
+        src_on = ((src.get("learn") or {}).get("on")) or []
+        if not src_on:
+            return
+        sx, sy = self._zone_center(src["points"])
         tx, ty = self._zone_center(target["points"])
         dx, dy = tx - sx, ty - sy
         shifted = []
