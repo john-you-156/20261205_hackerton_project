@@ -253,17 +253,21 @@ class BinaryMonitorWindow(tk.Toplevel):
         binary = white_mask(frame, (x1, y1, x2, y2), mask, thr)
         white = int(cv2.countNonZero(binary)) if binary is not None else 0
 
+        occ = bool(live_rule is not None and getattr(live_rule, "occluded", False))
+        occ_cov = float(getattr(live_rule, "occlude_cov", 0.0)) if occ else 0.0
+        occ_pct = int(getattr(live_rule, "occlude_pct", zone.get("occlude_pct", 50)))
+
         if is_bright and live_rule is not None and hasattr(live_rule, "baseline"):
             base = live_rule.baseline()
             need = live_rule.threshold_area()
-            lit = bool(live_rule.lit)
+            lit = bool(live_rule.lit) and not occ
         else:
             frac = zone.get("bright_base_frac") if is_bright else None
             base = float(frac) * area if frac is not None else None
             if base is None and len(self._hist) >= 8:
                 base = float(np.percentile([h[1] for h in self._hist], 25))
             need = max(base * ratio, base + add, 1.0) if base is not None else None
-            lit = bool(need is not None and white >= need)
+            lit = bool(need is not None and white >= need) and not occ
 
         now = time.time()
         self._hist.append((now, white, base, need, lit))
@@ -279,7 +283,12 @@ class BinaryMonitorWindow(tk.Toplevel):
         self._prev_lit = lit
 
         # 배너 & 수치 갱신
-        if base is None:
+        if occ:
+            self.banner.configure(
+                text=f"⊘ 물체 가림 예외 처리 중 ({occ_cov:.0%} 덮임 · 기준 {occ_pct}%) — 오탐 방지", bg="#8a5a00")
+            self.lbl_stats.configure(
+                text=f"흰색 면적: {white} px / 전체 {area:.0f} px   |   물체 가림({occ_cov:.0%})으로 판정 제외   |   밝기 기준: {thr}")
+        elif base is None:
             self.banner.configure(text=f"◌ 평소 면적 재는 중…   (지금 흰색 {white} px)", bg="#44506a")
             self.lbl_stats.configure(
                 text=f"흰색 면적: {white} px / 전체 {area:.0f} px ({white / area:.0%})   |   밝기 기준값: {thr}")

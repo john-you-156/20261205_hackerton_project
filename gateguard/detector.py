@@ -147,9 +147,31 @@ class ColorRule:
         x1, y1 = max(0, x), max(0, y)
         x2, y2 = min(work_w, x + w), min(work_h, y + h)
         self.rect = (x1, y1, x2, y2)
+        self._work_size = (work_w, work_h)
         full = geo.poly_mask(zone["points"], work_w, work_h)
         self.mask = full[y1:y2, x1:x2]
         self.area = float(cv2.countNonZero(self.mask)) if self.mask.size else 0.0
+        # 물체 가림(옷·신체 등) 판정용 외곽 링 마스크 (ROI 바로 바깥 띠)
+        occ_raw = zone.get("occlude_pct")
+        if occ_raw is None:
+            occ_raw = color_cfg.get("occlude_pct", 50)
+        self.occlude_pct = max(0, min(100, int(round(float(occ_raw)))))
+        self.occlude_ratio = self.occlude_pct / 100.0
+        pad_ring = max(8, min(20, int(round(min(max(1, x2 - x1), max(1, y2 - y1)) * 0.45))))
+        rx1, ry1 = max(0, x1 - pad_ring), max(0, y1 - pad_ring)
+        rx2, ry2 = min(work_w, x2 + pad_ring), min(work_h, y2 + pad_ring)
+        self.ring_rect = (rx1, ry1, rx2, ry2)
+        full_crop = full[ry1:ry2, rx1:rx2]
+        if full_crop.size:
+            rk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (pad_ring * 2 + 1, pad_ring * 2 + 1))
+            self.ring_mask = cv2.subtract(cv2.dilate(full_crop, rk), full_crop)
+            self.ring_area = float(cv2.countNonZero(self.ring_mask))
+        else:
+            self.ring_mask = None
+            self.ring_area = 0.0
+        self.occluded = False
+        self.occlude_cov = 0.0
+        self._inner_match_ratio = 0.0
         self.target = list(zone.get("color_hsv") or color_cfg.get("target_hsv") or DEFAULT_RED_HSV)
         self.custom_color = bool(zone.get("color_hsv"))
         self.default_bounds = color_bounds(self.target, color_cfg.get("h_tol", 12), color_cfg.get("s_tol", 90),
@@ -220,27 +242,84 @@ class ColorRule:
         """켜짐 여부 판단 값 계산. 반환: True/False (켜짐)."""
         x1, y1, x2, y2 = self.rect
         self.best_box = None
+        self._inner_match_ratio = 0.0
         if self.area <= 0 or x2 <= x1 or y2 <= y1:
             self.score, self.pixels = 0.0, 0
             return False
         hsv = cv2.cvtColor(work[y1:y2, x1:x2], cv2.COLOR_BGR2HSV)
         if self.learned:
-            best, box = 0.0, None
+            best, box, best_px = 0.0, None, 0
             for s in self.shapes:
-                sc, bx = s.score(self._masked(hsv, s.bounds, s.off_mask))
+                mm = self._masked(hsv, s.bounds, s.off_mask)
+                px = int(cv2.countNonZero(mm))
+                if px > best_px:
+                    best_px = px
+                sc, bx = s.score(mm)
                 if sc > best:
                     best, box = sc, bx
             self.score = best
+            self.pixels = best_px
+            self._inner_match_ratio = best_px / self.area
             if box is not None:
                 self.best_box = (box[0] + x1, box[1] + y1, box[2], box[3])
             return best >= self.match_score
         m = self._masked(hsv, self.default_bounds, self.off_default)
         self.pixels = int(cv2.countNonZero(m))
+        self._inner_match_ratio = self.pixels / self.area
         self.score = min(1.0, self.pixels / max(1.0, float(self.min_pixels)))
         if self.pixels:
             bx, by, bw, bh = cv2.boundingRect(m)
             self.best_box = (bx + x1, by + y1, bw, bh)
         return self.pixels >= self.min_pixels
+
+    def _outer_match_ratio(self, work):
+        """ROI 바깥 링에도 같은 감지 색이 퍼져 있는 비율(정지한 큰 물체 가림 확인용)."""
+        if self.ring_mask is None or self.ring_area <= 0:
+            return 0.0
+        rx1, ry1, rx2, ry2 = self.ring_rect
+        hsv = cv2.cvtColor(work[ry1:ry2, rx1:rx2], cv2.COLOR_BGR2HSV)
+        if self.learned and self.shapes:
+            best = 0.0
+            for s in self.shapes:
+                m = cv2.bitwise_and(learn.lamp_mask(hsv, s.bounds), self.ring_mask)
+                r = float(cv2.countNonZero(m)) / self.ring_area
+                if r > best:
+                    best = r
+            return best
+        m = cv2.bitwise_and(learn.lamp_mask(hsv, self.default_bounds), self.ring_mask)
+        return float(cv2.countNonZero(m)) / self.ring_area
+
+    def _check_occlusion(self, work, fg=None):
+        """다른 물체(옷·신체 등)가 ROI 의 occlude_pct(%) 이상을 덮었는지 판정.
+
+        작은 전구 불빛만 켜진 경우와 구분하기 위해:
+          1) 움직임(fg)이 ROI 내부 occlude_ratio 이상 AND 바깥 링 25% 이상(외부에서 덮고 지나가는 큰 물체)
+          2) 또는 감지 픽셀 자체가 ROI 내부 occlude_ratio 이상 AND 바깥 링 30% 이상(멈춰 선 흰 옷·빨간 옷 등)
+        """
+        if self.occlude_pct <= 0 or self.area <= 0 or self.ring_mask is None or self.ring_area <= 0:
+            return False, 0.0
+        rx1, ry1, rx2, ry2 = self.ring_rect
+        x1, y1, x2, y2 = self.rect
+        if fg is not None and fg.size > 0:
+            ww, wh = self._work_size
+            sx = fg.shape[1] / float(max(1, ww))
+            sy = fg.shape[0] / float(max(1, wh))
+            fx1, fy1 = max(0, int(rx1 * sx)), max(0, int(ry1 * sy))
+            fx2 = min(fg.shape[1], max(fx1 + 1, int(round(rx2 * sx))))
+            fy2 = min(fg.shape[0], max(fy1 + 1, int(round(ry2 * sy))))
+            patch = cv2.resize(fg[fy1:fy2, fx1:fx2], (rx2 - rx1, ry2 - ry1), interpolation=cv2.INTER_NEAREST)
+            inner_fg = patch[y1 - ry1:y2 - ry1, x1 - rx1:x2 - rx1]
+            if inner_fg.shape == self.mask.shape:
+                fg_in = float(cv2.countNonZero(cv2.bitwise_and(inner_fg, self.mask))) / self.area
+                if fg_in >= self.occlude_ratio:
+                    fg_out = float(cv2.countNonZero(cv2.bitwise_and(patch, self.ring_mask))) / self.ring_area
+                    if fg_out >= 0.25:
+                        return True, fg_in
+        if self._inner_match_ratio >= self.occlude_ratio:
+            outer_r = self._outer_match_ratio(work)
+            if outer_r >= 0.30:
+                return True, self._inner_match_ratio
+        return False, 0.0
 
     def _track(self, lit, t):
         """켜짐/꺼짐 전환을 따라가며 깜빡임 횟수와 연속 점등 시간을 계산."""
@@ -277,8 +356,13 @@ class ColorRule:
             return lit and self.steady_start is not None and t - self.steady_start >= self.hold
         return lit and self.start is not None and t - self.start >= self.hold
 
-    def update(self, work, t):
+    def update(self, work, t, fg=None):
         lit = self.measure(work)
+        occ, cov = self._check_occlusion(work, fg)
+        self.occluded = occ
+        self.occlude_cov = cov if occ else 0.0
+        if occ:
+            lit = False
         self._track(lit, t)
         gap = self.max_phase + 0.2 if self.light_mode == "blink" else self.BLINK_GAP
         if lit:
@@ -291,7 +375,9 @@ class ColorRule:
             elif t - self.off_since >= gap:
                 self.start = None
                 self.fired = False
-        if self.light_mode == "blink":
+        if occ:
+            self.state_text = f"가림 예외({cov:.0%})"
+        elif self.light_mode == "blink":
             self.state_text = f"점멸 {self.blinks}/{self.blink_count}회"
         elif self.light_mode == "steady":
             dur = t - self.steady_start if (lit and self.steady_start is not None) else 0.0
@@ -399,11 +485,19 @@ class BrightRule(ColorRule):
             return None
         return max(base * self.ratio, base + self.add, 1.0)
 
+    def _outer_match_ratio(self, work):
+        """ROI 바깥 링에도 기준값 이상 흰색이 퍼져 있는 비율(정지한 흰 옷·가방 등 가림 확인용)."""
+        if self.ring_mask is None or self.ring_area <= 0:
+            return 0.0
+        m = white_mask(work, self.ring_rect, self.ring_mask, self.thr)
+        return float(cv2.countNonZero(m)) / self.ring_area if m is not None else 0.0
+
     def measure(self, work):
         m = white_mask(work, self.rect, self.mask, self.thr)
         self.white_px = m
         self.white = int(cv2.countNonZero(m)) if m is not None else 0
         self.pixels = self.white
+        self._inner_match_ratio = self.white / max(1.0, self.area)
         self.need = self.threshold_area()
         self.best_box = None
         if m is not None and self.white:
@@ -411,12 +505,12 @@ class BrightRule(ColorRule):
             self.best_box = (bx + self.rect[0], by + self.rect[1], bw, bh)
         lit = self.need is not None and self.white >= self.need
         self.score = min(1.0, self.white / self.need) if self.need else 0.0
-        if not lit and not self.base_learned:
-            self.history.append(self.white)  # 꺼짐 상태 면적으로 평소를 자동 갱신
         return lit
 
-    def update(self, work, t):
-        ev = super().update(work, t)
+    def update(self, work, t, fg=None):
+        ev = super().update(work, t, fg=fg)
+        if not self.lit and not self.occluded and not self.base_learned:
+            self.history.append(self.white)  # 가림이 아닌 꺼짐 상태 면적으로만 평소를 자동 갱신
         if ev:
             base = self.baseline() or 0.0
             ev["type"] = "bright"
@@ -859,7 +953,7 @@ class RuleEngine:
         out = []
         if work is not None:
             for rule in self.color_rules:
-                ev = rule.update(work, t)
+                ev = rule.update(work, t, fg=fg)
                 if ev:
                     ev["_rule_obj"] = rule
                     out.append(ev)

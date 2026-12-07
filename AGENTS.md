@@ -28,7 +28,7 @@
 ## 개발·검사 명령 (어느 PC 든 Python 3.9+ 64bit)
 ```
 pip install -r requirements.txt
-python main.py --selftest      # 필수: 합성 영상으로 8가지 점검, 끝에 "결과: 통과 ✅"
+python main.py --selftest      # 필수: 합성 영상으로 9가지 점검, 끝에 "결과: 통과 ✅"
 python main.py --demo          # 시연 모드(화면)
 python main.py                 # 일반 실행
 ```
@@ -53,7 +53,7 @@ gateguard/facemask.py       텔레그램 전송용 사진·영상 사람 얼굴 
 gateguard/updates.py        Victus: 새 버전 ZIP·L540 상태 파일 확인
 gateguard/overlay.py        영상 위 표시(한글)
 gateguard/demo.py           합성 시연 영상(demo_gate_v2.mp4) + ROI 프리셋
-gateguard/selftest.py       화면 없는 점검 8가지
+gateguard/selftest.py       화면 없는 점검 9가지
 gateguard/ui/app.py         메인 화면(돋보기·휠 확대 포함), ui/dialogs.py 설정 창들, ui/playbar.py 파일 재생 막대(오른쪽 끌기 구간 선택),
                             ui/player.py 이벤트 영상 창, ui/entry_preview.py 연속 입장 설정 창의 움직이는 예시,
                             ui/dialogs.py BrightDialog(흰색 면적 설정: 기준값 슬라이더 + 실시간 이진화 미리보기),

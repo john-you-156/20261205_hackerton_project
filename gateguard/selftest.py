@@ -17,6 +17,8 @@
   7) 영상 확대      : 게이트 주변만 2배로 확대(ROI 자동 이동)해도 1) 과 같은 경보 4개
   8) 흰색 면적      : 작은 전구의 흰 부분이 3x3 → 7x7 픽셀로 넓어지는 영상에서 흰색 면적 경보 1번
                       (박스 밖 흰 옷 사람은 무시)
+  9) 물체 가림 예외 : 흰 옷(사람)이 ROI 를 50% 이상 통째로 덮고 지나가면 오경보 0번,
+                      이후 전구 불빛이 실제로 켜질 때만 경보 1번
 """
 import os
 import queue
@@ -53,6 +55,27 @@ def make_bright_video(path, seconds=9, fps=15):
         x = int(-60 + t * 90)
         cv2.rectangle(f, (x, 250), (x + 40, 340), (245, 245, 245), -1)
         f = np.clip(f.astype(np.int16) + rng.normal(0, 4, f.shape).astype(np.int16), 0, 255).astype(np.uint8)
+        wr.write(f)
+    wr.release()
+    return [[295 / w, 175 / h], [335 / w, 175 / h], [335 / w, 209 / h], [295 / w, 209 / h]]
+
+
+def make_occlude_video(path, seconds=11, fps=15):
+    """물체 가림 시험 영상: 3.5~5.5초에 흰 옷이 ROI 를 완전히 덮음(무시돼야 함) + 7.0~9.0초에 실제 전구 점등."""
+    w, h = 640, 360
+    wr = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+    rng = np.random.default_rng(11)
+    for i in range(int(seconds * fps)):
+        t = i / fps
+        f = np.full((h, w, 3), 105, np.uint8)
+        cv2.rectangle(f, (300, 180), (330, 204), (45, 45, 50), -1)
+        r = 3 if 7.0 <= t < 9.0 else 1
+        cv2.rectangle(f, (315 - r, 190 - r), (315 + r, 190 + r), (250, 250, 250), -1)
+        if 3.5 <= t < 5.5:
+            # 흰 옷/신체가 ROI 와 주변까지 통째로 덮고 지나감
+            cx = int(280 + (t - 3.5) * 35)
+            cv2.rectangle(f, (cx - 45, 130), (cx + 45, 260), (248, 248, 248), -1)
+        f = np.clip(f.astype(np.int16) + rng.normal(0, 3, f.shape).astype(np.int16), 0, 255).astype(np.uint8)
         wr.write(f)
     wr.release()
     return [[295 / w, 175 / h], [335 / w, 175 / h], [335 / w, 209 / h], [295 / w, 209 / h]]
@@ -261,6 +284,14 @@ def run_selftest(video=None, keep=False):
     cfg8["zones"] = [{"id": 1, "name": "전구 흰색", "mode": "bright", "points": box, "bright_thr": 200,
                       "bright_base_frac": round(9 / (40 * 34), 6), "bright_ratio": 1.5, "bright_add": 3}]
     passes.append(("8) 흰색 면적 (전구 흰 부분이 넓어지면)", cfg8, ["bright"], None, bright_video))
+
+    occ_video = os.path.join(home, "occlude.mp4")
+    obox = make_occlude_video(occ_video)
+    cfg9 = base_cfg("config_occlude.json")
+    cfg9["zones"] = [{"id": 1, "name": "전구 흰색(가림예외)", "mode": "bright", "points": obox, "bright_thr": 200,
+                      "bright_base_frac": round(9 / (40 * 34), 6), "bright_ratio": 1.5, "bright_add": 3,
+                      "occlude_pct": 50}]
+    passes.append(("9) 물체 가림 예외 (옷이 ROI 50%+ 덮으면 무시, 전구만 경보)", cfg9, ["bright"], None, occ_video))
 
     result = 0
     for title, cfg, expected, *extra in passes:

@@ -187,6 +187,7 @@ class SettingsDialog(_Modal):
             "c_match": tk.IntVar(value=int(round(col.get("match_score", 0.45) * 100))),
             "c_hold": tk.DoubleVar(value=col["hold_sec"]),
             "c_ignore": tk.BooleanVar(value=bool(col["ignore_initial"])),
+            "c_occlude": tk.IntVar(value=int(col.get("occlude_pct", 50))),
             "sensitivity": tk.IntVar(value=int(d["sensitivity"])),
             "zone_occupancy": tk.IntVar(value=int(round(d["zone_occupancy"] * 100))),
             "zone_hold_sec": tk.DoubleVar(value=d["zone_hold_sec"]),
@@ -268,6 +269,8 @@ class SettingsDialog(_Modal):
         self._row(f, 7, "켜짐 지속 시간(초)", self._spin("c_hold", 0.0, 5, 0.1), "깜빡임은 0.6초 안이면 계속 켜진 것으로 봄")
         self._row(f, 8, "이미 켜져 있던 불 무시", lambda p: ttk.Checkbutton(p, variable=self.v["c_ignore"]),
                   "감시 시작 때 켜져 있던 불은 꺼졌다 다시 켜질 때만 경보")
+        self._row(f, 9, "물체 가림 예외 기준(%)", self._spin("c_occlude", 0, 100, 5),
+                  "옷·신체 등이 ROI의 이 비율 이상 덮으면 오탐 무시 (0=끄기, 기본 50%)")
         return f
 
     def _set_color(self, hsv):
@@ -383,6 +386,7 @@ class SettingsDialog(_Modal):
         col["match_score"] = max(10, min(95, self._get("c_match", int, int(col.get("match_score", 0.45) * 100)))) / 100.0
         col["hold_sec"] = max(0.0, self._get("c_hold", float, col["hold_sec"]))
         col["ignore_initial"] = bool(self.v["c_ignore"].get())
+        col["occlude_pct"] = max(0, min(100, self._get("c_occlude", int, col.get("occlude_pct", 50))))
         d["sensitivity"] = max(1, min(100, self._get("sensitivity", int, d["sensitivity"])))
         d["zone_occupancy"] = self._get("zone_occupancy", int, int(d["zone_occupancy"] * 100)) / 100.0
         d["zone_hold_sec"] = self._get("zone_hold_sec", float, d["zone_hold_sec"])
@@ -437,6 +441,8 @@ class ZoneDialog(_Modal):
             "blink_count": tk.IntVar(value=int(zone.get("blink_count", 3))),
             "blink_window": tk.DoubleVar(value=float(zone.get("blink_window", 4.0))),
             "match": tk.IntVar(value=int(round(float(zone.get("match_score") or color_cfg.get("match_score", 0.45)) * 100))),
+            "occlude": tk.IntVar(value=int(zone.get("occlude_pct") if zone.get("occlude_pct") is not None
+                                           else color_cfg.get("occlude_pct", 50))),
         }
         f = ttk.Frame(self, padding=14)
         f.pack(fill="both", expand=True)
@@ -475,6 +481,11 @@ class ZoneDialog(_Modal):
         ttk.Spinbox(f, from_=10, to=95, increment=5, textvariable=self.v["match"], width=6).grid(row=r, column=1, sticky="w")
         ttk.Label(f, text="학습한 박스만 해당 (낮추면 민감)", foreground="#666").grid(row=r, column=2, columnspan=2, sticky="w")
         r += 1
+        ttk.Label(f, text="물체 가림 예외(%)").grid(row=r, column=0, sticky="w", pady=3)
+        ttk.Spinbox(f, from_=0, to=100, increment=5, textvariable=self.v["occlude"], width=6).grid(row=r, column=1, sticky="w")
+        ttk.Label(f, text="옷·신체 등이 이 비율 이상 덮으면 무시 (0=끄기)", foreground="#666").grid(
+            row=r, column=2, columnspan=2, sticky="w")
+        r += 1
         ttk.Separator(f).grid(row=r, column=0, columnspan=4, sticky="ew", pady=6)
         r += 1
         status = f"켜짐 학습 {len(lc.get('on') or [])}개 · 정상 상태 학습 {'있음' if lc.get('off') else '없음'}"
@@ -508,6 +519,7 @@ class ZoneDialog(_Modal):
         z["blink_count"] = max(2, self._num("blink_count", int, 3))
         z["blink_window"] = max(0.5, self._num("blink_window", float, 4.0))
         z["match_score"] = max(10, min(95, self._num("match", int, 45))) / 100.0
+        z["occlude_pct"] = max(0, min(100, self._num("occlude", int, 50)))
         self.result = {"zone": z, "action": action}
         self.destroy()
 
@@ -634,12 +646,13 @@ class BrightDialog(_Modal):
 
     PREV_W, PREV_H = 200, 150
 
-    def __init__(self, parent, zone, get_frame, get_size, new=False):
+    def __init__(self, parent, zone, get_frame, get_size, new=False, default_occlude=50):
         super().__init__(parent, ("흰색 면적 박스 만들기 - " if new else "흰색 면적 설정 - ") + zone.get("name", ""))
         self.zone = dict(zone)
         self.get_frame, self.get_size = get_frame, get_size
         self.base_frac = zone.get("bright_base_frac")
         light = zone.get("light_mode", "any")
+        occ_init = zone.get("occlude_pct") if zone.get("occlude_pct") is not None else default_occlude
         self.v = {
             "name": tk.StringVar(value=zone.get("name", "")),
             "thr": tk.IntVar(value=int(zone.get("bright_thr", BRIGHT_DEFAULTS["bright_thr"]))),
@@ -649,6 +662,7 @@ class BrightDialog(_Modal):
             "hold": tk.DoubleVar(value=float(zone.get("hold_sec", 0.2 if light == "any" else 0.5))),
             "blink_count": tk.IntVar(value=int(zone.get("blink_count", 3))),
             "blink_window": tk.DoubleVar(value=float(zone.get("blink_window", 4.0))),
+            "occlude": tk.IntVar(value=int(occ_init)),
         }
         self._photos = []
         self._job = None
@@ -705,6 +719,12 @@ class BrightDialog(_Modal):
         ttk.Label(box, text="초 안에").pack(side="left", padx=2)
         ttk.Spinbox(box, from_=2, to=20, increment=1, textvariable=self.v["blink_count"], width=4).pack(side="left")
         ttk.Label(box, text="번").pack(side="left", padx=2)
+        r += 1
+        ttk.Label(f, text="물체 가림 예외").grid(row=r, column=0, sticky="w", pady=(6, 3))
+        box = ttk.Frame(f)
+        box.grid(row=r, column=1, columnspan=2, sticky="w", pady=(6, 3))
+        ttk.Spinbox(box, from_=0, to=100, increment=5, textvariable=self.v["occlude"], width=5).pack(side="left")
+        ttk.Label(box, text="% 이상 옷·신체 등이 덮으면 오탐 무시 (0=끄기)", foreground="#555").pack(side="left", padx=4)
         r += 1
         side = ttk.Frame(f)
         side.grid(row=0, column=3, rowspan=12, sticky="n", padx=(16, 0))
@@ -825,6 +845,7 @@ class BrightDialog(_Modal):
         z["hold_sec"] = round(max(0.1, self._num("hold", float, 0.2)), 2)
         z["blink_count"] = max(2, self._num("blink_count", int, 3))
         z["blink_window"] = round(max(0.5, self._num("blink_window", float, 4.0)), 1)
+        z["occlude_pct"] = max(0, min(100, self._num("occlude", int, 50)))
         self.result = z
         self.destroy()
 

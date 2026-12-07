@@ -936,7 +936,8 @@ class GateGuardApp:
             zone["bright_thr"] = m[2]
             zone["bright_base_frac"] = round(m[0] / m[1], 6)
         self.cancel_draw()
-        res = BrightDialog(self.root, zone, self._clean_quiet, self.monitor.work_size, new=True).show()
+        res = BrightDialog(self.root, zone, self._clean_quiet, self.monitor.work_size, new=True,
+                           default_occlude=self.config["color"].get("occlude_pct", 50)).show()
         if res:
             zone = res
         self.config["zones"] = self.config["zones"] + [zone]
@@ -956,7 +957,8 @@ class GateGuardApp:
         zone = next((z for z in self.config["zones"] if z["id"] == rid), None)
         if zone is None:
             return
-        res = BrightDialog(self.root, zone, self._clean_quiet, self.monitor.work_size).show()
+        res = BrightDialog(self.root, zone, self._clean_quiet, self.monitor.work_size,
+                           default_occlude=self.config["color"].get("occlude_pct", 50)).show()
         if not res:
             return
         self._update_item("zones", rid, lambda it: it.update(res))
@@ -983,7 +985,8 @@ class GateGuardApp:
         if m is not None:
             z.setdefault("bright_thr", m[2])
             z.setdefault("bright_base_frac", round(m[0] / m[1], 6))
-        res = BrightDialog(self.root, z, self._clean_quiet, self.monitor.work_size, new=True).show()
+        res = BrightDialog(self.root, z, self._clean_quiet, self.monitor.work_size, new=True,
+                           default_occlude=self.config["color"].get("occlude_pct", 50)).show()
         if not res:
             return
         self._update_item("zones", rid, lambda it: it.update(res))

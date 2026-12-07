@@ -151,24 +151,29 @@ def draw_rois(frame, zones, lines, rules=None, now=None, color_cfg=None):
         target = rule.target if rule is not None else (z.get("color_hsv") or default_hsv)
         swatch = hsv_to_bgr(target)
         lit = rule is not None and rule.lit
+        occ = rule is not None and getattr(rule, "occluded", False)
         alert = rule is not None and rule.alert_until > now
-        cv2.polylines(frame, [pts], True, swatch, 4 if (lit or alert) else 2, cv2.LINE_AA)
+        border_col = (140, 140, 180) if occ else swatch
+        cv2.polylines(frame, [pts], True, border_col, 4 if (lit or alert) else 2, cv2.LINE_AA)
         if not lit:
             cv2.polylines(frame, [pts], True, WHITE, 1, cv2.LINE_AA)
-        if rule is not None and rule.best_box is not None and (lit or rule.score >= 0.2):
+        if rule is not None and not occ and rule.best_box is not None and (lit or rule.score >= 0.2):
             bx, by, bw, bh = rule.best_box
             cv2.rectangle(frame, (bx - 3, by - 3), (bx + bw + 3, by + bh + 3), GREEN if lit else (160, 160, 160), 2)
-        label = z.get("name") or f"빨간불 {z['id']}"
+        label = z.get("name") or f"ROI {z['id']}"
         if rule is not None:
-            if rule.learned:
-                label += f" [학습{len(rule.shapes)}] 일치 {rule.score:.0%}"
+            if occ:
+                label += f" [가림 예외 {rule.occlude_cov:.0%}]"
             else:
-                label += f" {rule.pixels}px"
-            if rule.off_hsv is not None:
-                label += " ·배경"
-            label += " ON" if lit else ""
-            if rule.light_mode != "any":
-                label += f"  {rule.state_text}"
+                if rule.learned:
+                    label += f" [학습{len(rule.shapes)}] 일치 {rule.score:.0%}"
+                else:
+                    label += f" {rule.pixels}px"
+                if rule.off_hsv is not None:
+                    label += " ·배경"
+                label += " ON" if lit else ""
+                if rule.light_mode != "any":
+                    label += f"  {rule.state_text}"
         tw, th = TEXT.put(frame, label, (top[0] + 16, top[1] - 4), 14, WHITE, (40, 40, 40), anchor="lb")
         sx, sy = int(top[0]), int(top[1] - 4 - th)
         cv2.rectangle(frame, (sx, sy), (sx + 14, sy + th), swatch, -1)
@@ -267,9 +272,10 @@ CYAN = (255, 220, 0)
 def draw_bright(frame, zone, pts, rule, now):
     """흰색 면적 박스: 이진화로 흰색으로 센 점을 하늘색(켜지면 노랑)으로 칠하고 면적·평소·기준 표시."""
     lit = rule is not None and rule.lit
+    occ = rule is not None and getattr(rule, "occluded", False)
     alert = rule is not None and rule.alert_until > now
-    color = RED if alert else ((0, 230, 255) if lit else CYAN)
-    if rule is not None and rule.white_px is not None:
+    color = RED if alert else ((140, 140, 180) if occ else ((0, 230, 255) if lit else CYAN))
+    if rule is not None and not occ and rule.white_px is not None:
         x1, y1, x2, y2 = rule.rect
         roi = frame[y1:y2, x1:x2]
         if roi.shape[:2] == rule.white_px.shape[:2]:
@@ -277,14 +283,17 @@ def draw_bright(frame, zone, pts, rule, now):
     cv2.polylines(frame, [pts], True, color, 3 if (lit or alert) else 2, cv2.LINE_AA)
     label = (zone.get("name") or f"흰색 {zone['id']}") + " [흰색 면적]"
     if rule is not None:
-        base = rule.baseline()
-        if base is None:
-            label += f" {rule.white}px · 평소 면적 재는 중…"
+        if occ:
+            label += f" [가림 예외 {rule.occlude_cov:.0%}]"
         else:
-            label += f" {rule.white}px / 평소 {base:.0f} → 기준 {rule.threshold_area():.0f}"
-        label += " ON" if lit else ""
-        if rule.light_mode != "any":
-            label += f"  {rule.state_text}"
+            base = rule.baseline()
+            if base is None:
+                label += f" {rule.white}px · 평소 면적 재는 중…"
+            else:
+                label += f" {rule.white}px / 평소 {base:.0f} → 기준 {rule.threshold_area():.0f}"
+            label += " ON" if lit else ""
+            if rule.light_mode != "any":
+                label += f"  {rule.state_text}"
     top = pts[np.argmin(pts[:, 1])]
     TEXT.put(frame, label, (top[0], top[1] - 4), 14, BLACK if not alert else WHITE, color, anchor="lb")
 
