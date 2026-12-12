@@ -1,8 +1,8 @@
 # AGENTS.md — GateGuard 작업 규칙 (Antigravity·Claude 등 AI 에이전트 공통)
 
-> **먼저 `HANDOFF.md` 를 읽으세요.** 지금 상태, 하던 일, 다음 할 일이 거기 있습니다.
-> 작업을 마치고 푸시할 때마다 `HANDOFF.md` 를 갱신해서, 언제든 다른 에이전트가 이어받을 수 있게 합니다.
-> **해커톤 본선 당일(2026-12-07)**: `HANDOFF.md` 의 "0. 오늘(대회 당일)" 절부터. 발표 중 푸시 금지(푸시 = 자동 배포).
+> **먼저 `HANDOFF.md` 를 읽으세요.** 지금 상태, 전체 개발 결과, 로컬 미커밋 변경, 다음 할 일이 거기 있습니다.
+> 작업을 마치고 푸시할 때마다 `HANDOFF.md` 를 갱신해서, Claude Code·Antigravity 어느 에이전트든 바로 이어받을 수 있게 합니다.
+> **운영/시연 주의**: `feature/gateguard-app` 에 코드 푸시 = L540 자동 빌드·Victus 배포(문서 `.md` 만 변경 시 빌드 생략). 현장 시연·발표 중에는 코드 푸시 금지.
 
 ## 프로젝트 한 줄
 지하철 개찰구 CCTV 화면(USB 카메라로 모니터 촬영 또는 HDMI 분배·캡처)을 보며 **게이트 경광등 빨간불**과
@@ -19,7 +19,7 @@
 | **L540** | 빌드 전용. 저장소 클론 + `.venv`, 작업 스케줄러 `GateGuardAutoBuild` 가 `tools/auto_build.py` 상주 실행 | `C:\GateGuard` (저장소) |
 | **Victus** (yc-laptop) | 실행 PC. 빌드된 EXE 사용 | `C:\GateGuard\GateGuard\GateGuard.exe` |
 
-- 저장소: https://github.com/john-you-156/20261205_hackerton_project , 작업 브랜치 **`feature/gateguard-app`** (PR #1, main 병합 전)
+- 저장소: https://github.com/john-you-156/20261205_hackerton_project (Public), 작업 브랜치 **`feature/gateguard-app`** (`v1.0` 커밋 `6b6f71b` 기준 `main` 병합·동기화 완료; L540 자동 빌드는 `feature/gateguard-app` 감시)
 - **푸시 = 배포**: L540 이 20초마다 새 커밋 확인 → 빌드(셀프테스트 통과해야) → 구글 드라이브 `내 드라이브\GateGuard_release\GateGuard.zip`
   + `GateGuard_status.json`(빌드 중/완성/실패) → Victus 앱이 30초마다 보고 "업데이트할까요?"
 - 그래서 **깨진 코드를 푸시하지 말 것.** 푸시 전 반드시 셀프테스트 통과.
@@ -45,8 +45,8 @@ gateguard/pipeline.py       감시 루프: 보정→(영상 확대 구역)→축
 gateguard/detector.py       판정: ColorRule(경광등 점등/점멸·학습), BrightRule(흰색 면적: 이진화 흰 점 면적이 평소의 ○배↑,
                             ColorRule 상속 — 점등/점멸·경보 처리 공유, mode "bright"), EntryRule(연속 입장, 양방향), ZoneRule(움직임)
 gateguard/combine.py        경보 조건 AND/OR 규칙
-gateguard/learn.py          경광등 켜짐/정상 학습(색 범위+형태)
-gateguard/segment_learn.py  영상 구간(A~B)에서 깜빡이는 불빛 찾기 → 점멸 조건·켜짐/정상 학습 자동, 판정으로 확인
+gateguard/learn.py          경광등 켜짐/정상 학습(이진화 통합 + 색·형태) + 전구 1클릭 ✨ 자동 설정(auto_setup_from_click, 꺼짐 장면 자동 탐색)
+gateguard/segment_learn.py  영상 구간(A~B)에서 깜빡이는 불빛 찾기 → 이진화(learn_lamp_bright)·색상 점멸 조건·켜짐/정상 학습 자동 + 판정 검증
 gateguard/recorder.py       사건 전 10초 메모리 버퍼, 이벤트 영상, 상시 녹화, 용량 정리
 gateguard/notifier.py       텔레그램 전송 큐(전송 직전 얼굴 자동 마스킹 호출)
 gateguard/facemask.py       텔레그램 전송용 사진·영상 사람 얼굴 자동 마스킹(YuNet ONNX 우선, Haar 자동 대체; PC 원본 미변경)
